@@ -284,6 +284,442 @@ DOS_OPS = {'int', 'iretd', 'in', 'out', 'insb', 'insw', 'insd', 'outsb', 'outsw'
 # host keeps g_seg_* and the matching *_BASE in step (recomp_set_seg).
 DOS_SEG_IDX = {X86_REG_ES: 0, X86_REG_FS: 4, X86_REG_GS: 5}
 
+# Cross-block flag liveness bitmask:
+#   LIVE_TUPLE (1): lazy flag tuple (_flag_k, _flag_a, _flag_b) may be read.
+#   LIVE_CF    (2): running carry flag (_cf) may be read.
+#   LIVE_ALL   (3): both may be read.
+# Keeping CF separate from TUPLE is essential because `inc`/`dec` kill TUPLE
+# while preserving CF (e.g. `cmp edi, 0x20; inc cl; jae`).
+LIVE_NONE = 0
+LIVE_TUPLE = 1
+LIVE_CF = 2
+LIVE_ALL = LIVE_TUPLE | LIVE_CF
+
+# Forward reaching-flag-state lattice sentinels:
+#   FLAG_UNDEF   : unreachable / unvisited (bottom)
+#   FLAG_UNKNOWN : conflicting predecessors, entry, call, or runtime-only kind (top)
+FLAG_UNDEF = object()
+FLAG_UNKNOWN = object()
+
+_FCOMI_OPS = frozenset(('fcomi', 'fucomi', 'fcompi', 'fucompi', 'fcomip', 'fucomip'))
+_SSE_COMI_OPS = frozenset(('comiss', 'ucomiss', 'comisd', 'ucomisd'))
+_SHIFT_OPS = frozenset(('shl', 'sal', 'shr', 'sar'))
+_DSHIFT_OPS = frozenset(('shld', 'shrd'))
+_ROTATE_OPS = frozenset(('rol', 'ror', 'rcl', 'rcr'))
+_BT_OPS = frozenset(('bt', 'bts', 'btr', 'btc'))
+
+
+def _norm_mnemonic(insn) -> str:
+    """Normalize lock/repz-ret prefixes the same way _lift_instruction does."""
+    m = insn.mnemonic
+    if m.startswith('lock'):
+        m = m[4:].strip() or (insn.op_str.split() or [''])[0]
+    parts = m.split()
+    if len(parts) >= 2 and parts[-1] in ('ret', 'retn') and parts[0] in ('rep', 'repz', 'repe', 'bnd'):
+        m = parts[-1]
+    return m
+
+
+def _is_iat_jmp(insn, iat_map) -> bool:
+    """True for `jmp dword ptr [iat_slot]` where iat_slot is a known import."""
+    if not iat_map or insn.mnemonic != 'jmp':
+        return False
+    ops = insn.operands if insn.operands else []
+    if len(ops) == 1 and ops[0].type == X86_OP_MEM:
+        mem = ops[0].mem
+        if not mem.base and not mem.index and (mem.disp & 0xFFFFFFFF) in iat_map:
+            return True
+    return False
+
+
+def _shift_const_count(insn, op):
+    """Return immediate shift count masked to 5 bits, or None if non-constant."""
+    if op.type == X86_OP_IMM:
+        return op.imm & 31
+    return None
+
+
+def insn_flag_effects(insn, dos=False, call_pop=()):
+    """Return `(use_mask, kill_mask, out_state, elidable)` for one instruction.
+
+    - `use_mask`: LIVE_* bits read by this instruction (including RECOMP_FLAGS_OUT).
+    - `kill_mask`: LIVE_* bits unconditionally overwritten by this instruction.
+    - `out_state`:
+        * None         -> preserves incoming static flag state
+        * FLAG_UNKNOWN -> invalidates static flag state (runtime _flag_k needed)
+        * (setter, w)  -> establishes static flag state (canonical setter, width)
+    - `elidable`: True if this instruction's flag writes can be skipped when its
+      written bits are dead in `live_out`.
+    """
+    m = _norm_mnemonic(insn)
+    ops = insn.operands if insn.operands else []
+
+    # Conditional consumers (read all flags; preserve them).
+    if m in COND_MAP or m in SETCC_MAP or m in CMOVCC_MAP or m in ('loope', 'loopne', 'into'):
+        return (LIVE_ALL, LIVE_NONE, None, False)
+
+    # Pure EFLAGS readers (preserve flags).
+    if m in ('pushfd', 'pushf', 'lahf'):
+        return (LIVE_ALL, LIVE_NONE, None, False)
+
+    # Full flag writers that do NOT read flags (and can elide flag writes when dead).
+    if m == 'add' and len(ops) == 2:
+        return (LIVE_NONE, LIVE_ALL, ('add', op_bits(ops[0])), True)
+    if m == 'sub' and len(ops) == 2:
+        return (LIVE_NONE, LIVE_ALL, ('cmp', op_bits(ops[0])), True)
+    if m == 'neg' and len(ops) == 1:
+        return (LIVE_NONE, LIVE_ALL, ('cmp', op_bits(ops[0])), True)
+    if m in ('and', 'or', 'xor') and len(ops) == 2:
+        return (LIVE_NONE, LIVE_ALL, ('test', op_bits(ops[0])), True)
+    if m == 'xadd' and len(ops) == 2:
+        return (LIVE_NONE, LIVE_ALL, ('add', op_bits(ops[0])), True)
+    if m == 'cmpxchg' and len(ops) == 2:
+        return (LIVE_NONE, LIVE_ALL, ('cmp', op_bits(ops[0])), True)
+    if m in ('bsf', 'bsr') and len(ops) == 2:
+        return (LIVE_NONE, LIVE_ALL, ('test', 32), True)
+    if m in ('mul', 'imul') and len(ops) == 1:
+        return (LIVE_NONE, LIVE_ALL, FLAG_UNKNOWN, True)
+
+    # Partial flag writers (write TUPLE, preserve CF!).
+    if m == 'inc' and len(ops) == 1:
+        return (LIVE_NONE, LIVE_TUPLE, ('inc', op_bits(ops[0])), True)
+    if m == 'dec' and len(ops) == 1:
+        return (LIVE_NONE, LIVE_TUPLE, ('dec', op_bits(ops[0])), True)
+
+    # Compare / test (always kept to preserve any stack-probe memory access,
+    # while killing all earlier flag writes).
+    if m == 'cmp' and len(ops) == 2:
+        return (LIVE_NONE, LIVE_ALL, ('cmp', op_bits(ops[0])), False)
+    if m == 'test' and len(ops) == 2:
+        return (LIVE_NONE, LIVE_ALL, ('test', op_bits(ops[0])), False)
+
+    # Bit test (writes TUPLE; bts/btr/btc reuse _flag_a/_flag_b as temps so not elidable).
+    if m in _BT_OPS and len(ops) == 2:
+        return (LIVE_NONE, LIVE_TUPLE, ('bt', 32), False)
+
+    # Carry arithmetic (reads carry, writes all flags; trailing flag pack elidable).
+    if m in ('adc', 'sbb') and len(ops) == 2:
+        return (LIVE_ALL, LIVE_ALL, FLAG_UNKNOWN, True)
+
+    # Shifts: constant nonzero count unconditionally overwrites all flags;
+    # variable count (or 0) may leave prior flags untouched -> kill = 0.
+    if m in _SHIFT_OPS and len(ops) == 2:
+        cn = _shift_const_count(insn, ops[1])
+        kill = LIVE_ALL if (cn is not None and cn > 0) else LIVE_NONE
+        return (LIVE_NONE, kill, FLAG_UNKNOWN, True)
+    if m in _DSHIFT_OPS and len(ops) == 3:
+        cn = _shift_const_count(insn, ops[2])
+        w = op_bits(ops[0])
+        kill = LIVE_ALL if (cn is not None and 0 < cn < w) else LIVE_NONE
+        return (LIVE_NONE, kill, FLAG_UNKNOWN, True)
+
+    # Rotates: may have effective count 0 (preserves flags); call recomp_eflags_setcf.
+    if m in _ROTATE_OPS:
+        return (LIVE_ALL, LIVE_NONE, FLAG_UNKNOWN, False)
+
+    # Direct EFLAGS writers.
+    if m == 'sahf':
+        return (LIVE_NONE, LIVE_ALL, ('eflags', 32), False)
+    if m in ('popfd', 'popf'):
+        return (LIVE_NONE, LIVE_ALL, FLAG_UNKNOWN, False)
+    if m in _FCOMI_OPS or m in _SSE_COMI_OPS:
+        return (LIVE_NONE, LIVE_ALL, ('eflags', 32), False)
+
+    # Partial EFLAGS modifiers (read existing tuple via recomp_eflags*).
+    if m in ('clc', 'stc'):
+        return (LIVE_TUPLE, LIVE_ALL, FLAG_UNKNOWN, False)
+    if m in ('cmc', 'cmpxchg8b', 'lsl', 'lar', 'verr', 'verw'):
+        return (LIVE_ALL, LIVE_NONE, FLAG_UNKNOWN, False)
+
+    # String compares / scans.
+    scmp = Lifter._string_cmp_base(insn, m)
+    if scmp or m == 'scasd':
+        parts = m.split()
+        has_rep = len(parts) > 1 and parts[0] in ('rep', 'repe', 'repz', 'repne', 'repnz')
+        if has_rep:
+            # ecx == 0 leaves flags unchanged.
+            return (LIVE_NONE, LIVE_NONE, FLAG_UNKNOWN, False)
+        return (LIVE_NONE, LIVE_ALL, ('cmp', 32), False)
+
+    # Calls, returns, traps, syscalls: RECOMP_FLAGS_OUT() reads all flags.
+    if m == 'call':
+        target = insn.get_branch_target() if hasattr(insn, 'get_branch_target') else None
+        if target in call_pop:
+            return (LIVE_ALL, LIVE_NONE, FLAG_UNKNOWN, False)
+        return (LIVE_ALL, LIVE_ALL, FLAG_UNKNOWN, False)
+    if m in ('ret', 'retn', 'retf', 'iretd'):
+        return (LIVE_ALL, LIVE_NONE, FLAG_UNKNOWN, False)
+    if m in ('int', 'int1') and m != 'int3':
+        return (LIVE_ALL, LIVE_ALL if dos else LIVE_NONE, FLAG_UNKNOWN, False)
+    if dos and m == 'hlt':
+        return (LIVE_ALL, LIVE_NONE, FLAG_UNKNOWN, False)
+
+    # Everything else (mov, lea, push, pop, jmp, jecxz, loop, x87 arithmetic,
+    # MMX, non-comi SSE, div/idiv, 2/3-op imul, movs/stos/lods, cld/std, etc.)
+    # neither reads nor writes the arithmetic flag state.
+    return (LIVE_NONE, LIVE_NONE, None, False)
+
+
+def _flag_meet(a, b):
+    if a is FLAG_UNDEF:
+        return b
+    if b is FLAG_UNDEF:
+        return a
+    if a == b:
+        return a
+    return FLAG_UNKNOWN
+
+
+def analyze_flags_cfg(instructions, leaders, entry_addrs, gaps=None,
+                      indirect_targets=None, label_all=False,
+                      push_ret=(), push_ret_far=(), body_addrs=None,
+                      fused_pairs=None, dos=False, call_pop=(), iat_map=None):
+    """Run backward live-flags and forward reaching-flag-state analysis on a
+    linear instruction list (used by generate.lift_function_linear).
+
+    Returns `(live_out, block_in_state)`:
+    - `live_out`: list of LIVE_* masks indexed by instruction index `k`.
+      `live_out[k]` is the set of flag bits live immediately AFTER instruction `k`.
+    - `block_in_state`: dict mapping block-start address -> `(setter, width)`
+      when ALL incoming paths agree on a single static flag kind & width (and
+      the block is not an external entry / EH resume / arbitrary _ljump target).
+      Addresses absent or mapped to None must reset `lifter._flag_state = None`.
+    """
+    n = len(instructions)
+    if n == 0:
+        return [], {}
+
+    gaps = gaps or {}
+    fused_pairs = fused_pairs or {}
+    body_addrs = body_addrs if body_addrs is not None else {i.address for i in instructions}
+    addr_to_idx = {ins.address: k for k, ins in enumerate(instructions)}
+    entry_set = {a for a in entry_addrs if a in addr_to_idx}
+
+    # Build basic block boundaries.
+    block_starts = {0}
+    for a in leaders:
+        if a in addr_to_idx:
+            block_starts.add(addr_to_idx[a])
+    for a in entry_set:
+        block_starts.add(addr_to_idx[a])
+    if label_all:
+        block_starts.update(range(n))
+    for k, ins in enumerate(instructions):
+        if k in fused_pairs:
+            block_starts.add(k)
+            if k + 2 < n:
+                block_starts.add(k + 2)
+            continue
+        if (k - 1) in fused_pairs:
+            continue
+        m = _norm_mnemonic(ins)
+        is_term = (m in ('jmp', 'ret', 'retn', 'retf', 'iretd', 'int3', 'hlt')
+                   or m in COND_MAP or m in ('jecxz', 'jcxz', 'loop', 'loope', 'loopne')
+                   or k in gaps)
+        if is_term and k + 1 < n:
+            block_starts.add(k + 1)
+
+    # Remove the second instruction of any fused (push; jmp) pair from block_starts.
+    for k in fused_pairs:
+        block_starts.discard(k + 1)
+
+    starts_sorted = sorted(block_starts)
+    start_to_bid = {idx: bid for bid, idx in enumerate(starts_sorted)}
+    addr_to_bid = {instructions[idx].address: bid for bid, idx in enumerate(starts_sorted)}
+    num_blocks = len(starts_sorted)
+    EXIT_BID = num_blocks  # synthetic exit node: RECOMP_FLAGS_OUT() -> LIVE_ALL
+
+    # Partition instruction index ranges per block (excluding fused second insn).
+    block_insns = []
+    for bid, s_idx in enumerate(starts_sorted):
+        e_idx = starts_sorted[bid + 1] if bid + 1 < num_blocks else n
+        idxs = [k for k in range(s_idx, e_idx) if (k - 1) not in fused_pairs]
+        block_insns.append(idxs)
+
+    # Precompute per-instruction effects and block-level CFG edges.
+    effects = [None] * n
+    for k, ins in enumerate(instructions):
+        if k in fused_pairs:
+            effects[k] = (LIVE_ALL, LIVE_ALL, FLAG_UNKNOWN, False)
+        elif (k - 1) in fused_pairs:
+            effects[k] = (LIVE_NONE, LIVE_NONE, None, False)
+        else:
+            effects[k] = insn_flag_effects(ins, dos=dos, call_pop=call_pop)
+
+    succs = [[] for _ in range(num_blocks)]
+    all_bids = list(range(num_blocks))
+    push_ret_bids = [addr_to_bid[t] for t in push_ret if t in addr_to_bid]
+
+    for bid in range(num_blocks):
+        idxs = block_insns[bid]
+        if not idxs:
+            continue
+        k_end = idxs[-1]
+        ins = instructions[k_end]
+        out = set()
+
+        def add_target(va):
+            if va in addr_to_bid:
+                out.add(addr_to_bid[va])
+            else:
+                out.add(EXIT_BID)
+
+        def add_fallthrough():
+            if k_end in gaps:
+                add_target(gaps[k_end])
+            elif k_end + 1 < n:
+                nxt_addr = instructions[k_end + 1].address
+                if nxt_addr in addr_to_bid:
+                    out.add(addr_to_bid[nxt_addr])
+                else:
+                    out.add(EXIT_BID)
+            else:
+                out.add(EXIT_BID)
+
+        if k_end in fused_pairs:
+            add_target(fused_pairs[k_end])
+        else:
+            m = _norm_mnemonic(ins)
+            if m in ('ret', 'retn', 'retf', 'iretd'):
+                out.add(EXIT_BID)
+                if m in ('ret', 'retn') and not ins.op_str:
+                    for tb in push_ret_bids:
+                        out.add(tb)
+            elif m == 'int3':
+                pass  # int3 returns without RECOMP_FLAGS_OUT
+            elif m == 'hlt':
+                if dos:
+                    add_fallthrough()
+            elif m == 'jmp':
+                t = ins.get_branch_target() if hasattr(ins, 'get_branch_target') else None
+                if t is not None:
+                    add_target(t)
+                else:
+                    # Indirect jump: always has default -> RECOMP_ITAIL (EXIT_BID).
+                    out.add(EXIT_BID)
+                    if label_all:
+                        out.update(all_bids)
+                    elif _is_iat_jmp(ins, iat_map):
+                        pass  # IAT thunk only leaves the function
+                    else:
+                        jt = getattr(ins, 'jump_table_targets', None)
+                        tgts = jt if jt else (indirect_targets or ())
+                        for ta in tgts:
+                            if ta in addr_to_bid:
+                                out.add(addr_to_bid[ta])
+            elif m in COND_MAP or m in ('jecxz', 'jcxz', 'loop', 'loope', 'loopne'):
+                t = ins.get_branch_target() if hasattr(ins, 'get_branch_target') else None
+                if t is not None:
+                    add_target(t)
+                add_fallthrough()
+            else:
+                add_fallthrough()
+
+        succs[bid] = sorted(out)
+
+    # ---- Backward liveness fixed-point ----
+    # Compute block transfer summaries (gen, kill) so iteration is O(blocks).
+    blk_use = [LIVE_NONE] * num_blocks
+    blk_kill = [LIVE_NONE] * num_blocks
+    for bid in range(num_blocks):
+        u = LIVE_NONE
+        kl = LIVE_NONE
+        for k in reversed(block_insns[bid]):
+            iu, ik, _, _ = effects[k]
+            u = iu | (u & ~ik)
+            kl = (kl | ik) & ~iu
+        blk_use[bid] = u
+        blk_kill[bid] = kl
+
+    live_in = [LIVE_NONE] * (num_blocks + 1)
+    live_in[EXIT_BID] = LIVE_ALL
+    live_out_blk = [LIVE_NONE] * num_blocks
+
+    # Reverse-postorder / reverse-index iteration converges in 2-3 passes.
+    changed = True
+    while changed:
+        changed = False
+        for bid in range(num_blocks - 1, -1, -1):
+            lo = LIVE_NONE
+            for s in succs[bid]:
+                lo |= live_in[s]
+            li = blk_use[bid] | (lo & ~blk_kill[bid])
+            if lo != live_out_blk[bid] or li != live_in[bid]:
+                live_out_blk[bid] = lo
+                live_in[bid] = li
+                changed = True
+
+    # Per-instruction live_out.
+    live_out = [LIVE_ALL] * n
+    for bid in range(num_blocks):
+        cur = live_out_blk[bid]
+        for k in reversed(block_insns[bid]):
+            live_out[k] = cur
+            iu, ik, _, _ = effects[k]
+            cur = iu | (cur & ~ik)
+
+    # ---- Forward reaching-flag-state fixed-point ----
+    # Any block whose incoming state could arrive from outside (entry, shared,
+    # alias, EH resume, push_ret) or from an unresolved _ljump starts UNKNOWN.
+    in_state = [FLAG_UNDEF] * num_blocks
+    out_state = [FLAG_UNDEF] * num_blocks
+    for a in entry_set:
+        in_state[addr_to_bid[a]] = FLAG_UNKNOWN
+    for tb in push_ret_bids:
+        in_state[tb] = FLAG_UNKNOWN
+    if label_all:
+        for bid in range(num_blocks):
+            in_state[bid] = FLAG_UNKNOWN
+
+    def run_block_fwd(bid, st):
+        if st is FLAG_UNDEF:
+            return FLAG_UNDEF
+        cur = st
+        for k in block_insns[bid]:
+            _, ik, ost, elidable = effects[k]
+            # If this instruction's flag writes will be elided as dead, it does
+            # not update runtime _flag_k/_flag_a/_flag_b, so invalidate state.
+            if elidable and ik != LIVE_NONE:
+                lo = live_out[k]
+                if (ik == LIVE_ALL and lo == LIVE_NONE) or (ik == LIVE_TUPLE and (lo & LIVE_TUPLE) == 0):
+                    cur = FLAG_UNKNOWN
+                    continue
+            if ost is not None:
+                cur = ost
+        return cur
+
+    # Precompute predecessors for forward propagation.
+    preds = [[] for _ in range(num_blocks)]
+    for bid in range(num_blocks):
+        for s in succs[bid]:
+            if s != EXIT_BID:
+                preds[s].append(bid)
+
+    changed = True
+    while changed:
+        changed = False
+        for bid in range(num_blocks):
+            st = in_state[bid]
+            for p in preds[bid]:
+                st = _flag_meet(st, out_state[p])
+            ost = run_block_fwd(bid, st)
+            if st != in_state[bid] or ost != out_state[bid]:
+                in_state[bid] = st
+                out_state[bid] = ost
+                changed = True
+
+    block_in_state = {}
+    for bid, s_idx in enumerate(starts_sorted):
+        st = in_state[bid]
+        addr = instructions[s_idx].address
+        if isinstance(st, tuple):
+            block_in_state[addr] = st
+        else:
+            block_in_state[addr] = None
+
+    return live_out, block_in_state
+
+
 class Lifter:
     """Lifts x86 instructions to C code using a global register model."""
 
@@ -348,6 +784,7 @@ class Lifter:
         self._jump_targets = None  # arms its switch tables dispatch to
         self._flag_state = None  # (setter_mnemonic, operands_str)
         self._flag_seq = 0       # bumped whenever the flags are written
+        self._live_flags = LIVE_ALL  # liveness mask after current instruction
         self._fp_depth = 0  # FPU stack depth tracking
 
     def _branch_to(self, target: int) -> str:
@@ -847,14 +1284,19 @@ class Lifter:
         else:
             return f"/* flag from {setter} */ {cmp_macro}({ops})"
 
-    def lift_instruction(self, insn) -> list:
+    def lift_instruction(self, insn, live_flags: int = LIVE_ALL) -> list:
         """Lift one instruction, recording the runtime flag kind if it wrote flags."""
         seq0 = self._flag_seq
         stops = self._branch_targets if self._branch_targets is not None else self._labels
         if stops is None or insn.address in stops:
             self._push_jmp = False   # a ret others branch to returns for them
         self._insn_flag_width = 32    # only this instruction's _flag_capture narrows it
-        lines = self._lift_instruction(insn)
+        prev_live = self._live_flags
+        self._live_flags = live_flags
+        try:
+            lines = self._lift_instruction(insn)
+        finally:
+            self._live_flags = prev_live
         self._prev_bytes = bytes(insn.bytes)
         m, ops = insn.mnemonic, insn.operands
         # `push x; [mov r, y]; ret` is a jump to x (ole32's delay-load failure
@@ -1052,58 +1494,78 @@ class Lifter:
             if len(ops) == 2:
                 a = self._fmt_read(ops[0])
                 b = self._fmt_read(ops[1])
-                lines.append(self._flag_capture(a, b, op_bits(ops[0])))
-                # add writes CF, and `add eax, eax / adc edx, edx` -- a 64-bit
-                # shift left -- reads it straight from _cf. Unpublished, the adc
-                # took whatever an earlier imul left there, and Nocturne's
-                # fixed-point polygon clipper put clipped x a hair below zero:
-                # a 65535-pixel span. The capture is left-aligned for narrow
-                # operands, so the carry out of bit 31 is the carry at any width.
-                lines.append("_cf = (uint32_t)((uint32_t)(_flag_a + _flag_b) < (uint32_t)_flag_a);")
-                lines.append(f"{self._fmt_write(ops[0], f'{a} + {b}')}; {comment}")
-                self._flag_state = ('add', "_flag_a, _flag_b")
+                if self._live_flags == LIVE_NONE:
+                    lines.append(f"{self._fmt_write(ops[0], f'{a} + {b}')}; {comment}")
+                    self._flag_state = None
+                else:
+                    lines.append(self._flag_capture(a, b, op_bits(ops[0])))
+                    # add writes CF, and `add eax, eax / adc edx, edx` -- a 64-bit
+                    # shift left -- reads it straight from _cf. Unpublished, the adc
+                    # took whatever an earlier imul left there, and Nocturne's
+                    # fixed-point polygon clipper put clipped x a hair below zero:
+                    # a 65535-pixel span. The capture is left-aligned for narrow
+                    # operands, so the carry out of bit 31 is the carry at any width.
+                    lines.append("_cf = (uint32_t)((uint32_t)(_flag_a + _flag_b) < (uint32_t)_flag_a);")
+                    lines.append(f"{self._fmt_write(ops[0], f'{a} + {b}')}; {comment}")
+                    self._flag_state = ('add', "_flag_a, _flag_b")
 
         elif m == 'sub':
             if len(ops) == 2:
                 a = self._fmt_read(ops[0])
                 b = self._fmt_read(ops[1])
-                lines.append(self._flag_capture(a, b, op_bits(ops[0])))
-                # sub writes CF too -- same reasoning as cmp above. Publish it
-                # before the write-back, while _flag_a/_flag_b still hold the
-                # operands rather than the result.
-                lines.append("_cf = (uint32_t)CMP_B(_flag_a, _flag_b);")
-                lines.append(f"{self._fmt_write(ops[0], f'{a} - {b}')}; {comment}")
-                self._flag_state = ('sub', "_flag_a, _flag_b")
+                if self._live_flags == LIVE_NONE:
+                    lines.append(f"{self._fmt_write(ops[0], f'{a} - {b}')}; {comment}")
+                    self._flag_state = None
+                else:
+                    lines.append(self._flag_capture(a, b, op_bits(ops[0])))
+                    # sub writes CF too -- same reasoning as cmp above. Publish it
+                    # before the write-back, while _flag_a/_flag_b still hold the
+                    # operands rather than the result.
+                    lines.append("_cf = (uint32_t)CMP_B(_flag_a, _flag_b);")
+                    lines.append(f"{self._fmt_write(ops[0], f'{a} - {b}')}; {comment}")
+                    self._flag_state = ('sub', "_flag_a, _flag_b")
 
         elif m == 'inc':
             if len(ops) == 1:
                 a = self._fmt_read(ops[0])
-                lines.append(self._flag_capture(a, "1", op_bits(ops[0])))
-                lines.append(f"{self._fmt_write(ops[0], f'{a} + 1')}; {comment}")
-                self._flag_state = ('inc', "_flag_a, _flag_b")
+                if (self._live_flags & LIVE_TUPLE) == 0:
+                    lines.append(f"{self._fmt_write(ops[0], f'{a} + 1')}; {comment}")
+                    self._flag_state = None
+                else:
+                    lines.append(self._flag_capture(a, "1", op_bits(ops[0])))
+                    lines.append(f"{self._fmt_write(ops[0], f'{a} + 1')}; {comment}")
+                    self._flag_state = ('inc', "_flag_a, _flag_b")
 
         elif m == 'dec':
             if len(ops) == 1:
                 a = self._fmt_read(ops[0])
-                lines.append(self._flag_capture(a, "1", op_bits(ops[0])))
-                lines.append(f"{self._fmt_write(ops[0], f'{a} - 1')}; {comment}")
-                self._flag_state = ('dec', "_flag_a, _flag_b")
+                if (self._live_flags & LIVE_TUPLE) == 0:
+                    lines.append(f"{self._fmt_write(ops[0], f'{a} - 1')}; {comment}")
+                    self._flag_state = None
+                else:
+                    lines.append(self._flag_capture(a, "1", op_bits(ops[0])))
+                    lines.append(f"{self._fmt_write(ops[0], f'{a} - 1')}; {comment}")
+                    self._flag_state = ('dec', "_flag_a, _flag_b")
 
         elif m == 'neg':
             if len(ops) == 1:
                 a = self._fmt_read(ops[0])
-                lines.append(self._flag_capture("0", a, op_bits(ops[0])))
-                # NEG sets CF = (operand != 0), and MSVC leans on it for a
-                # branchless null check:
-                #     neg ecx / sbb ecx, ecx / and ecx, esi / add ecx, 8
-                # i.e. `ecx = (ecx ? esi : 0) + 8`. Without this, sbb reads a
-                # stale _cf, the select always yields 0, and the callee gets 8
-                # as its `this` -- which is how it presents: a __thiscall
-                # method dereferencing address 8. Unlike the cmp/sbb case
-                # below, NEG's carry is unambiguous and purely local.
-                lines.append(f"_cf = ({a}) != 0;")
-                lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)(-(int32_t){a})')}; {comment}")
-                self._flag_state = ('sub', "_flag_a, _flag_b")
+                if self._live_flags == LIVE_NONE:
+                    lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)(-(int32_t){a})')}; {comment}")
+                    self._flag_state = None
+                else:
+                    lines.append(self._flag_capture("0", a, op_bits(ops[0])))
+                    # NEG sets CF = (operand != 0), and MSVC leans on it for a
+                    # branchless null check:
+                    #     neg ecx / sbb ecx, ecx / and ecx, esi / add ecx, 8
+                    # i.e. `ecx = (ecx ? esi : 0) + 8`. Without this, sbb reads a
+                    # stale _cf, the select always yields 0, and the callee gets 8
+                    # as its `this` -- which is how it presents: a __thiscall
+                    # method dereferencing address 8. Unlike the cmp/sbb case
+                    # below, NEG's carry is unambiguous and purely local.
+                    lines.append(f"_cf = ({a}) != 0;")
+                    lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)(-(int32_t){a})')}; {comment}")
+                    self._flag_state = ('sub', "_flag_a, _flag_b")
 
         elif m == 'not':
             if len(ops) == 1:
@@ -1119,26 +1581,28 @@ class Lifter:
             # flags word, the way POPFD's does.
             a = self._fmt_read(ops[0])
             w = ops[0].size
+            dead = (self._live_flags == LIVE_NONE)
             if w == 1 and m == 'mul':
                 lines.append(f"{{ uint32_t _r = (uint32_t)LO8(eax) * (uint8_t)({a}); {comment}")
-                lines.append("  SET_LO16(eax, _r); uint32_t _ov = (_r >> 8) != 0;")
+                lines.append("  SET_LO16(eax, _r);" + (" }" if dead else " uint32_t _ov = (_r >> 8) != 0;"))
             elif w == 1:
                 lines.append(f"{{ int32_t _r = (int32_t)(int8_t)LO8(eax) * (int8_t)({a}); {comment}")
-                lines.append("  SET_LO16(eax, (uint16_t)_r); uint32_t _ov = _r != (int8_t)_r;")
+                lines.append("  SET_LO16(eax, (uint16_t)_r);" + (" }" if dead else " uint32_t _ov = _r != (int8_t)_r;"))
             elif w == 2 and m == 'mul':
                 lines.append(f"{{ uint32_t _r = (uint32_t)LO16(eax) * (uint16_t)({a}); {comment}")
-                lines.append("  SET_LO16(eax, _r); SET_LO16(edx, _r >> 16); uint32_t _ov = (_r >> 16) != 0;")
+                lines.append("  SET_LO16(eax, _r); SET_LO16(edx, _r >> 16);" + (" }" if dead else " uint32_t _ov = (_r >> 16) != 0;"))
             elif w == 2:
                 lines.append(f"{{ int32_t _r = (int32_t)(int16_t)LO16(eax) * (int16_t)({a}); {comment}")
                 lines.append("  SET_LO16(eax, (uint16_t)_r); SET_LO16(edx, (uint16_t)(_r >> 16));"
-                             " uint32_t _ov = _r != (int16_t)_r;")
+                             + (" }" if dead else " uint32_t _ov = _r != (int16_t)_r;"))
             elif m == 'mul':
                 lines.append(f"{{ uint64_t _r = (uint64_t)eax * (uint32_t)({a}); {comment}")
-                lines.append("  eax = (uint32_t)_r; edx = (uint32_t)(_r >> 32); uint32_t _ov = edx != 0;")
+                lines.append("  eax = (uint32_t)_r; edx = (uint32_t)(_r >> 32);" + (" }" if dead else " uint32_t _ov = edx != 0;"))
             else:
                 lines.append(f"{{ int64_t _r = (int64_t)(int32_t)eax * (int32_t)({a}); {comment}")
-                lines.append("  eax = (uint32_t)_r; edx = (uint32_t)(_r >> 32); uint32_t _ov = _r != (int32_t)_r;")
-            lines.append("  _flag_k = FK_EFLAGS; _flag_a = _ov ? 0x801u : 0u; _flag_b = 0; _cf = _ov; }")
+                lines.append("  eax = (uint32_t)_r; edx = (uint32_t)(_r >> 32);" + (" }" if dead else " uint32_t _ov = _r != (int32_t)_r;"))
+            if not dead:
+                lines.append("  _flag_k = FK_EFLAGS; _flag_a = _ov ? 0x801u : 0u; _flag_b = 0; _cf = _ov; }")
             self._flag_state = None
 
         elif m == 'imul':
@@ -1195,34 +1659,46 @@ class Lifter:
             if len(ops) == 2:
                 a = self._fmt_read(ops[0])
                 b = self._fmt_read(ops[1])
-                lines.append(self._flag_capture(a, b, op_bits(ops[0])))
-                lines.append(f"{self._fmt_write(ops[0], f'{a} & {b}')}; {comment}")
-                lines.append("_cf = 0;")
-                self._flag_state = ('and', "_flag_a, _flag_b")
+                if self._live_flags == LIVE_NONE:
+                    lines.append(f"{self._fmt_write(ops[0], f'{a} & {b}')}; {comment}")
+                    self._flag_state = None
+                else:
+                    lines.append(self._flag_capture(a, b, op_bits(ops[0])))
+                    lines.append(f"{self._fmt_write(ops[0], f'{a} & {b}')}; {comment}")
+                    lines.append("_cf = 0;")
+                    self._flag_state = ('and', "_flag_a, _flag_b")
 
         elif m == 'or':
             if len(ops) == 2:
                 a = self._fmt_read(ops[0])
                 b = self._fmt_read(ops[1])
-                lines.append(self._flag_capture(f"({a} | {b})", f"({a} | {b})", op_bits(ops[0])))
-                lines.append(f"{self._fmt_write(ops[0], f'{a} | {b}')}; {comment}")
-                lines.append("_cf = 0;")
-                self._flag_state = ('or', "_flag_a, _flag_b")
+                if self._live_flags == LIVE_NONE:
+                    lines.append(f"{self._fmt_write(ops[0], f'{a} | {b}')}; {comment}")
+                    self._flag_state = None
+                else:
+                    lines.append(self._flag_capture(f"({a} | {b})", f"({a} | {b})", op_bits(ops[0])))
+                    lines.append(f"{self._fmt_write(ops[0], f'{a} | {b}')}; {comment}")
+                    lines.append("_cf = 0;")
+                    self._flag_state = ('or', "_flag_a, _flag_b")
 
         elif m == 'xor':
             if len(ops) == 2:
                 a = self._fmt_read(ops[0])
                 b = self._fmt_read(ops[1])
                 # Detect xor reg, reg (zero idiom)
-                carry = '_cf'
-                if ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG and ops[0].reg == ops[1].reg:
-                    lines.append(self._flag_capture("0", "0", op_bits(ops[0])))
-                    lines.append(f"{self._fmt_write(ops[0], '0')}; {comment}")
+                is_zero = (ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG and ops[0].reg == ops[1].reg)
+                if self._live_flags == LIVE_NONE:
+                    lines.append(f"{self._fmt_write(ops[0], '0' if is_zero else f'{a} ^ {b}')}; {comment}")
+                    self._flag_state = None
                 else:
-                    lines.append(self._flag_capture(f"({a} ^ {b})", f"({a} ^ {b})", op_bits(ops[0])))
-                    lines.append(f"{self._fmt_write(ops[0], f'{a} ^ {b}')}; {comment}")
-                lines.append("_cf = 0;")
-                self._flag_state = ('xor', "_flag_a, _flag_b")
+                    if is_zero:
+                        lines.append(self._flag_capture("0", "0", op_bits(ops[0])))
+                        lines.append(f"{self._fmt_write(ops[0], '0')}; {comment}")
+                    else:
+                        lines.append(self._flag_capture(f"({a} ^ {b})", f"({a} ^ {b})", op_bits(ops[0])))
+                        lines.append(f"{self._fmt_write(ops[0], f'{a} ^ {b}')}; {comment}")
+                    lines.append("_cf = 0;")
+                    self._flag_state = ('xor', "_flag_a, _flag_b")
 
         # --- Shifts ---
         # shl/shr/sar set ZF/SF/PF from the result (when the count != 0). Capture
@@ -1233,10 +1709,11 @@ class Lifter:
             if len(ops) == 2:
                 a = self._fmt_read(ops[0])
                 b, bn = self._shift_count(ops[1])
-                res = f"({a} << {b})"
-                w = op_bits(ops[0])
-                lines.append(f"if ({b}) _cf = {self._shift_out_cf(a, b, bn, w, 'left')}; {comment}")
-                lines.append(self._shift_flags(res, b, w))
+                if self._live_flags != LIVE_NONE:
+                    res = f"({a} << {b})"
+                    w = op_bits(ops[0])
+                    lines.append(f"if ({b}) _cf = {self._shift_out_cf(a, b, bn, w, 'left')}; {comment}")
+                    lines.append(self._shift_flags(res, b, w))
                 lines.append(f"{self._fmt_write(ops[0], f'{a} << {b}')}; {comment}")
                 self._flag_state = None
 
@@ -1244,10 +1721,11 @@ class Lifter:
             if len(ops) == 2:
                 a = self._fmt_read(ops[0])
                 b, bn = self._shift_count(ops[1])
-                w = op_bits(ops[0])
-                res = f"({a} >> {b})"
-                lines.append(f"if ({b}) _cf = {self._shift_out_cf(a, b, bn, w, 'right')}; {comment}")
-                lines.append(self._shift_flags(res, b, w))
+                if self._live_flags != LIVE_NONE:
+                    w = op_bits(ops[0])
+                    res = f"({a} >> {b})"
+                    lines.append(f"if ({b}) _cf = {self._shift_out_cf(a, b, bn, w, 'right')}; {comment}")
+                    lines.append(self._shift_flags(res, b, w))
                 lines.append(f"{self._fmt_write(ops[0], f'{a} >> {b}')}; {comment}")
                 self._flag_state = None
 
@@ -1262,11 +1740,12 @@ class Lifter:
                 # its sprite offsets with `sar word ptr [x], 1` and drew every
                 # sprite 32768 pixels away.
                 sa = a if w == 32 else f"(int32_t)(int{w}_t)({a})"
-                res = f"((uint32_t)((int32_t){sa} >> {b}))"
-                # sar must publish CF for a following rcr (the clip's `sar;rcr` lerp).
-                lines.append(f"if ({b}) _cf = {self._shift_out_cf(a, b, bn, w, 'arith')}; {comment}")
-                lines.append(self._shift_flags(res, b, w))
-                lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)((int32_t){sa} >> {b})')};")
+                if self._live_flags != LIVE_NONE:
+                    res = f"((uint32_t)((int32_t){sa} >> {b}))"
+                    # sar must publish CF for a following rcr (the clip's `sar;rcr` lerp).
+                    lines.append(f"if ({b}) _cf = {self._shift_out_cf(a, b, bn, w, 'arith')}; {comment}")
+                    lines.append(self._shift_flags(res, b, w))
+                lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)((int32_t){sa} >> {b})')}; {comment}")
                 self._flag_state = None
 
         # shld/shrd: double-precision shift (64-bit window across dst:src). Used pervasively
@@ -1291,10 +1770,11 @@ class Lifter:
                     return lines
                 expr = (f"(({live}) ? ((({d}) >> ({c})) | "
                         f"((uint32_t)({s}) << ({w} - ({c})))) : ({d}))")
-                lines.append(f"if ({live}) _cf = "
-                             f"{self._shift_out_cf(d, c, cn, w, 'right')}; {comment}")
-                lines.append(self._shift_flags(expr, live, w))
-                lines.append(f"{self._fmt_write(ops[0], expr)};")
+                if self._live_flags != LIVE_NONE:
+                    lines.append(f"if ({live}) _cf = "
+                                 f"{self._shift_out_cf(d, c, cn, w, 'right')}; {comment}")
+                    lines.append(self._shift_flags(expr, live, w))
+                lines.append(f"{self._fmt_write(ops[0], expr)}; {comment}")
                 self._flag_state = None
 
         elif m == 'shld':
@@ -1313,10 +1793,11 @@ class Lifter:
                     return lines
                 expr = (f"(({live}) ? ((({d}) << ({c})) | "
                         f"((uint32_t)({s}) >> ({w} - ({c})))) : ({d}))")
-                lines.append(f"if ({live}) _cf = "
-                             f"{self._shift_out_cf(d, c, cn, w, 'left')}; {comment}")
-                lines.append(self._shift_flags(expr, live, w))
-                lines.append(f"{self._fmt_write(ops[0], expr)};")
+                if self._live_flags != LIVE_NONE:
+                    lines.append(f"if ({live}) _cf = "
+                                 f"{self._shift_out_cf(d, c, cn, w, 'left')}; {comment}")
+                    lines.append(self._shift_flags(expr, live, w))
+                lines.append(f"{self._fmt_write(ops[0], expr)}; {comment}")
                 self._flag_state = None
 
         # rol/ror/rcl/rcr: one emitter, because they share both of the things
@@ -1447,9 +1928,12 @@ class Lifter:
                 # result, then publish the whole flag word.
                 cin = 'recomp_carry(_flag_k, _flag_a, _flag_b, _cf)' if self.precise_carry else '_cf'
                 lines.append(f"{{ uint32_t _aa = {a}, _ab = {b}, _ac = {cin}; {comment}")
-                lines.append(f"  {self._fmt_write(ops[0], '_aa + _ab + _ac')};")
-                lines.append(f"  _flag_a = recomp_flags_adc(_aa, _ab, _ac); _flag_b = 0;")
-                lines.append(f"  _flag_k = FK_EFLAGS; _cf = _flag_a & 1u; }}")
+                if self._live_flags == LIVE_NONE:
+                    lines.append(f"  {self._fmt_write(ops[0], '_aa + _ab + _ac')}; }}")
+                else:
+                    lines.append(f"  {self._fmt_write(ops[0], '_aa + _ab + _ac')};")
+                    lines.append(f"  _flag_a = recomp_flags_adc(_aa, _ab, _ac); _flag_b = 0;")
+                    lines.append(f"  _flag_k = FK_EFLAGS; _cf = _flag_a & 1u; }}")
                 self._flag_state = None
 
         elif m == 'sbb':
@@ -1485,10 +1969,16 @@ class Lifter:
                 # Like adc: the borrow out is what the next sbb of a multi-word
                 # subtraction reads, so publish the flags rather than leave the
                 # previous instruction's.
-                lines.append(f"{{ uint32_t _sa = {a}, _sb = {b}, _sc = {carry}; {comment}")
-                lines.append(f"  {self._fmt_write(ops[0], value)};")
-                lines.append(f"  _flag_a = recomp_flags_sbb(_sa, _sb, _sc); _flag_b = 0;")
-                lines.append(f"  _flag_k = FK_EFLAGS; _cf = _flag_a & 1u; }}")
+                if self._live_flags == LIVE_NONE:
+                    if value == '_sc ? 0xFFFFFFFFu : 0':
+                        lines.append(f"{{ uint32_t _sc = {carry}; {self._fmt_write(ops[0], value)}; }} {comment}")
+                    else:
+                        lines.append(f"{{ uint32_t _sa = {a}, _sb = {b}, _sc = {carry}; {self._fmt_write(ops[0], value)}; }} {comment}")
+                else:
+                    lines.append(f"{{ uint32_t _sa = {a}, _sb = {b}, _sc = {carry}; {comment}")
+                    lines.append(f"  {self._fmt_write(ops[0], value)};")
+                    lines.append(f"  _flag_a = recomp_flags_sbb(_sa, _sb, _sc); _flag_b = 0;")
+                    lines.append(f"  _flag_k = FK_EFLAGS; _cf = _flag_a & 1u; }}")
                 self._flag_state = None
 
         # --- String Operations ---
@@ -2057,10 +2547,15 @@ class Lifter:
             src = self._fmt_read(ops[1])
             scan = ("for (_i = 0; !((_v >> _i) & 1u); _i++) ;" if m == 'bsf'
                     else "for (_i = 31; !((_v >> _i) & 1u); _i--) ;")
-            lines.append(f"{{ uint32_t _v = {src}, _i; if (_v) {{ {scan} "
-                         f"{self._fmt_write(ops[0], '_i')}; }} _flag_a = _flag_b = _v; }} _cf = 0; {comment}")
-            self._flag_state = ('test', '_flag_a, _flag_b')
-            self._flag_seq += 1
+            if self._live_flags == LIVE_NONE:
+                lines.append(f"{{ uint32_t _v = {src}, _i; if (_v) {{ {scan} "
+                             f"{self._fmt_write(ops[0], '_i')}; }} }} {comment}")
+                self._flag_state = None
+            else:
+                lines.append(f"{{ uint32_t _v = {src}, _i; if (_v) {{ {scan} "
+                             f"{self._fmt_write(ops[0], '_i')}; }} _flag_a = _flag_b = _v; }} _cf = 0; {comment}")
+                self._flag_state = ('test', '_flag_a, _flag_b')
+                self._flag_seq += 1
         # xadd and cmpxchg, nearly always behind `lock`: the inlined
         # InterlockedExchangeAdd / InterlockedCompareExchange of reference
         # counts and spin locks. lift32 had neither, so a release never
@@ -2069,11 +2564,16 @@ class Lifter:
         elif m == 'xadd' and len(ops) == 2:
             a = self._fmt_read(ops[0])
             b = self._fmt_read(ops[1])
-            lines.append(self._flag_capture(a, b, op_bits(ops[0])))
-            lines.append("_cf = (uint32_t)((uint32_t)(_flag_a + _flag_b) < (uint32_t)_flag_a);")
-            lines.append(f"{{ uint32_t _old = {a}, _sum = {a} + {b}; {self._fmt_write(ops[1], '_old')}; "
-                         f"{self._fmt_write(ops[0], '_sum')}; }} {comment}")
-            self._flag_state = ('add', "_flag_a, _flag_b")
+            if self._live_flags == LIVE_NONE:
+                lines.append(f"{{ uint32_t _old = {a}, _sum = {a} + {b}; {self._fmt_write(ops[1], '_old')}; "
+                             f"{self._fmt_write(ops[0], '_sum')}; }} {comment}")
+                self._flag_state = None
+            else:
+                lines.append(self._flag_capture(a, b, op_bits(ops[0])))
+                lines.append("_cf = (uint32_t)((uint32_t)(_flag_a + _flag_b) < (uint32_t)_flag_a);")
+                lines.append(f"{{ uint32_t _old = {a}, _sum = {a} + {b}; {self._fmt_write(ops[1], '_old')}; "
+                             f"{self._fmt_write(ops[0], '_sum')}; }} {comment}")
+                self._flag_state = ('add', "_flag_a, _flag_b")
 
         elif m == 'cmpxchg' and len(ops) == 2:
             # Compare the accumulator with the destination (flags as cmp);
@@ -2083,11 +2583,16 @@ class Lifter:
             acc, acc_w = {32: ('eax', 'eax = _d'), 16: ('LO16(eax)', 'SET_LO16(eax, _d)'),
                           8: ('LO8(eax)', 'SET_LO8(eax, _d)')}[bits]
             d = self._fmt_read(ops[0])
-            lines.append(self._flag_capture(acc, d, bits))
-            lines.append("_cf = (uint32_t)((uint32_t)_flag_a < (uint32_t)_flag_b);")
-            lines.append(f"{{ uint32_t _d = {d}; if ({acc} == _d) {{ {self._fmt_write(ops[0], self._fmt_read(ops[1]))}; }} "
-                         f"else {{ {acc_w}; }} }} {comment}")
-            self._flag_state = ('cmp', "_flag_a, _flag_b")
+            if self._live_flags == LIVE_NONE:
+                lines.append(f"{{ uint32_t _d = {d}; if ({acc} == _d) {{ {self._fmt_write(ops[0], self._fmt_read(ops[1]))}; }} "
+                             f"else {{ {acc_w}; }} }} {comment}")
+                self._flag_state = None
+            else:
+                lines.append(self._flag_capture(acc, d, bits))
+                lines.append("_cf = (uint32_t)((uint32_t)_flag_a < (uint32_t)_flag_b);")
+                lines.append(f"{{ uint32_t _d = {d}; if ({acc} == _d) {{ {self._fmt_write(ops[0], self._fmt_read(ops[1]))}; }} "
+                             f"else {{ {acc_w}; }} }} {comment}")
+                self._flag_state = ('cmp', "_flag_a, _flag_b")
 
         elif m == 'cmpxchg8b' and len(ops) == 1 and ops[0].type == X86_OP_MEM:
             # Compare edx:eax with the qword; equal: ZF=1 and it takes ecx:ebx,
@@ -2536,14 +3041,15 @@ class Lifter:
             return f"_st[{ops[0].reg - X86_REG_ST0}]"
         return "_st[0]"
 
-    def lift_basic_block(self, block) -> list:
+    def lift_basic_block(self, block, live_map=None) -> list:
         """Lift an entire basic block to C code."""
         lines = []
         lines.append(f"L_{block.start:08X}:")
 
         emitted = 0
         for insn in block.instructions:
-            lifted = self.lift_instruction(insn)
+            lf = live_map.get(insn.address, LIVE_ALL) if live_map is not None else LIVE_ALL
+            lifted = self.lift_instruction(insn, live_flags=lf)
             for line in lifted:
                 lines.append(f"    {line}")
                 if not line.lstrip().startswith('/*'):
@@ -2625,34 +3131,31 @@ class Lifter:
         if sorted_addrs and sorted_addrs[0] != func.address and func.address in self._labels:
             lines.append(f"    goto L_{func.address:08X};")
             lines.append("")
-        # A block reached only by falling through a conditional jump still has
-        # the flags the compare set -- a jcc does not touch them. MSVC leans on
-        # this constantly (jg/jl/jae chains off one `test` for 64-bit compares),
-        # and resetting at every block start turned the second jcc of every such
-        # chain into a read of a stale _cf.
-        targeted = set()
-        for b in func.blocks.values():
-            for insn in b.instructions:
-                if insn.mnemonic.startswith('j') or insn.mnemonic.startswith('loop'):
-                    op = insn.op_str.strip()
-                    if op.startswith('0x'):
-                        try:
-                            targeted.add(int(op, 16))
-                        except ValueError:
-                            pass
+        # Cross-block backward liveness & forward reaching-flag-state analysis
+        # over this function's CFG.
+        flat_insns = [i for a in sorted_addrs for i in func.blocks[a].instructions]
+        live_out_list, blk_in_state = analyze_flags_cfg(
+            flat_insns,
+            leaders=self._labels,
+            entry_addrs={func.address},
+            indirect_targets=self._jump_targets,
+            label_all=False,
+            body_addrs={i.address for i in flat_insns},
+            dos=self.dos,
+            call_pop=self.call_pop,
+            iat_map=self.iat_map,
+        )
+        live_map = {ins.address: live_out_list[k] for k, ins in enumerate(flat_insns)}
 
-        prev_end = None
-        prev_was_jcc = False
         for addr in sorted_addrs:
             block = func.blocks[addr]
-            carry = (prev_was_jcc and prev_end == addr and addr not in targeted)
-            if not carry:
+            st = blk_in_state.get(addr)
+            if st is not None:
+                self._flag_state = (st[0], "_flag_a, _flag_b")
+                self._flag_width = st[1]
+            else:
                 self._flag_state = None
-            last = block.instructions[-1] if block.instructions else None
-            prev_was_jcc = bool(last and last.mnemonic.startswith('j')
-                                and last.mnemonic not in ('jmp',))
-            prev_end = (last.address + last.size) if last else None
-            block_lines = self.lift_basic_block(block)
+            block_lines = self.lift_basic_block(block, live_map=live_map)
             lines.extend(block_lines)
             lines.append("")
 

@@ -15,6 +15,10 @@
 #include "recomp_trace.h"
 
 static const char* export_name(HMODULE h, unsigned ord);
+static uint32_t cb_wrap_va(uint32_t va);
+static uint32_t cb_thunk_to_va(uint32_t ptr);
+uint32_t cb_wrap_func(const char* name);   /* extern for the selftest */
+static int g_faulttrace;
 
 #if !defined(_MSC_VER) || !defined(_M_IX86)
 #error "native32 is MSVC x86 only: the bridge and the callback trampoline are inline asm"
@@ -784,6 +788,8 @@ static int lu2_is(uint32_t va);
 static int lu2_own(uint32_t va);
 static void lu2_funclet(void);
 recomp_func_t recomp_lookup(uint32_t va) {
+    uint32_t orig = cb_thunk_to_va(va);
+    if (orig) va = orig;
     if (lu2_is(g_cur_func) && va != g_cur_func && !lu2_own(va)) return lu2_funclet;   /* __local_unwind2's funclet call (eh32 section) */
     for (int i = 0; i < g_nreplace; i++)
         if (g_replace[i].va == va) return g_replace[i].fn;
@@ -1052,7 +1058,7 @@ static void shim_CreateThread(void) {
     uint32_t* a = (uint32_t*)(uintptr_t)(g_esp + 4);
     SIZE_T size = a[1] > GUEST_THREAD_STACK ? a[1] : GUEST_THREAD_STACK;
     HANDLE h = CreateThread((LPSECURITY_ATTRIBUTES)(uintptr_t)a[0], size,
-                            (LPTHREAD_START_ROUTINE)(uintptr_t)a[2], (LPVOID)(uintptr_t)a[3],
+                            (LPTHREAD_START_ROUTINE)(uintptr_t)cb_wrap_va(a[2]), (LPVOID)(uintptr_t)a[3],
                             a[4] | STACK_SIZE_PARAM_IS_A_RESERVATION, (LPDWORD)(uintptr_t)a[5]);
     g_eax = (uint32_t)(uintptr_t)h;
     if (getenv("NATIVE32_LOG_THREADS"))
@@ -1581,13 +1587,14 @@ int native32_bind(uint32_t base, native32_shim_t* shims, int nshims) {
                     shimmed++;
                 }
             if (!va && !guest && !by_ord && (va = codepage_func(nm)) != 0) shimmed++;
+            if (!va && !guest && !by_ord && (va = cb_wrap_func(nm)) != 0) shimmed++;
             /* A redirect by name covers an import by ordinal of that name too:
              * WSOCK32's connect is #4 to Napster, and a loopback guard that
              * missed it would let the program out (net32.c). */
             if (!va && !guest && by_ord) {
                 if (!h) h = LoadLibraryA(dll);
                 const char* en = h ? export_name(h, *ilt & 0xFFFF) : NULL;
-                if (en && (va = codepage_func(en)) != 0) shimmed++;
+                if (en && ((va = codepage_func(en)) != 0 || (va = cb_wrap_func(en)) != 0)) shimmed++;
             }
             if (!va) {
                 if (!guest && !h) h = LoadLibraryA(dll);
@@ -1649,7 +1656,10 @@ static struct { uint32_t va, purge; } cb_purge[1024];
 void (*native32_cb_in)(uint32_t* args);
 void (*native32_cb_out)(uint32_t* args, uint32_t* eax);
 
+static volatile LONG g_cb_total_count, g_cb_veh_count;
+
 static uint64_t __cdecl cb_run(uint32_t va, uint32_t* sp, uint32_t ecx, uint32_t* purge_out) {
+    InterlockedIncrement(&g_cb_total_count);
     recomp_func_t f = IS_SHIM_VA(va) ? recomp_lookup_import(va) : recomp_lookup(va);
     if (native32_trace_callbacks)
         fprintf(stderr, "[callback] sub_%08X (%08X %08X %08X %08X)\n", va, sp[1], sp[2], sp[3], sp[4]);
@@ -1755,6 +1765,281 @@ static __declspec(naked) void cb_tramp(void) {
     }
 }
 
+/* ---- Direct executable callback thunks (bypassing VEH) -------------------
+ * Without these, every Windows -> guest callback (WndProc, DialogProc,
+ * TimerProc, EnumWindows, CallWindowProc, ...) fetches a non-executable guest
+ * VA, takes a DEP access violation into the kernel, runs native32_veh(), and
+ * resumes at cb_tramp with eax = va. On a busy 180 Hz game that is hundreds of
+ * kernel exception round-trips per second.
+ *
+ * Each lifted callback VA gets one deduplicated 16-byte executable stub:
+ *     B8 <imm32 va>          ; mov eax, va
+ *     E9 <rel32 cb_tramp>    ; jmp cb_tramp
+ *     CC CC CC CC CC CC      ; int3 padding
+ * which enters cb_tramp with the exact same register and stack layout the VEH
+ * produced (esp = [ret][args], ecx intact, eax = va), zero exceptions raised.
+ * GetWindowLong/SetWindowLong/GetClassLong/GetClassInfo unwrap thunk pointers
+ * back to the guest VA so guest identity checks and indirect calls stay exact. */
+#define CB_SLAB_SIZE   4096u
+#define CB_THUNK_SIZE  16u
+#define CB_PER_SLAB    (CB_SLAB_SIZE / CB_THUNK_SIZE)   /* 256 */
+#define CB_MAX_SLABS   16
+#define CB_MAX_THUNKS  (CB_MAX_SLABS * CB_PER_SLAB)     /* 4096 */
+
+static CRITICAL_SECTION g_cb_cs;
+static int g_cb_cs_init;
+static uint32_t g_cb_slab[CB_MAX_SLABS];
+static volatile LONG g_cb_slab_n;
+static uint32_t g_cb_va[CB_MAX_THUNKS];
+static volatile LONG g_cb_count;
+
+static uint32_t cb_thunk_to_va(uint32_t ptr) {
+    LONG ns = g_cb_slab_n;
+    for (LONG s = 0; s < ns; s++) {
+        uint32_t base = g_cb_slab[s];
+        uint32_t off = ptr - base;
+        if (off < CB_SLAB_SIZE) {
+            if (off & (CB_THUNK_SIZE - 1u)) return 0;
+            LONG idx = s * (LONG)CB_PER_SLAB + (LONG)(off / CB_THUNK_SIZE);
+            return idx < g_cb_count ? g_cb_va[idx] : 0;
+        }
+    }
+    return 0;
+}
+
+static uint32_t cb_alloc_thunk(uint32_t va) {
+    if (!g_cb_cs_init) return va;
+    EnterCriticalSection(&g_cb_cs);
+    LONG n = g_cb_count;
+    for (LONG i = 0; i < n; i++) {
+        if (g_cb_va[i] == va) {
+            uint32_t slot = g_cb_slab[i / CB_PER_SLAB] + (uint32_t)(i % CB_PER_SLAB) * CB_THUNK_SIZE;
+            LeaveCriticalSection(&g_cb_cs);
+            return slot;
+        }
+    }
+    if (n >= (LONG)CB_MAX_THUNKS) {
+        LeaveCriticalSection(&g_cb_cs);
+        return va;   /* full: fall back cleanly to VEH */
+    }
+    LONG s = n / (LONG)CB_PER_SLAB;
+    if (s >= g_cb_slab_n) {
+        void* mem = VirtualAlloc(NULL, CB_SLAB_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!mem) {
+            LeaveCriticalSection(&g_cb_cs);
+            return va;
+        }
+        g_cb_slab[s] = (uint32_t)(uintptr_t)mem;
+        InterlockedExchange(&g_cb_slab_n, s + 1);
+    }
+    uint32_t slot = g_cb_slab[s] + (uint32_t)(n % CB_PER_SLAB) * CB_THUNK_SIZE;
+    uint8_t* p = (uint8_t*)(uintptr_t)slot;
+    int32_t rel = (int32_t)((uintptr_t)cb_tramp - ((uintptr_t)slot + 10));
+    p[0] = 0xB8;
+    memcpy(p + 1, &va, 4);
+    p[5] = 0xE9;
+    memcpy(p + 6, &rel, 4);
+    memset(p + 10, 0xCC, CB_THUNK_SIZE - 10);
+    FlushInstructionCache(GetCurrentProcess(), p, CB_THUNK_SIZE);
+    g_cb_va[n] = va;
+    InterlockedIncrement(&g_cb_count);
+    LeaveCriticalSection(&g_cb_cs);
+    return slot;
+}
+
+static uint32_t cb_wrap_va(uint32_t va) {
+    if (va < 0x10000u || va >= 0xFFFF0000u) return va;
+    if (cb_thunk_to_va(va)) return va;
+    if (IS_SHIM_VA(va)) return cb_alloc_thunk(va);
+    if (!native32_in_guest(va)) return va;
+    if (native_module_at(va) || data_section_code(va)) return va;
+    if (!recomp_lookup(va)) return va;
+    return cb_alloc_thunk(va);
+}
+
+static uint32_t cb_unwrap_va(uint32_t ptr) {
+    uint32_t orig = cb_thunk_to_va(ptr);
+    return orig ? orig : ptr;
+}
+
+void* native32_cb_thunk(uint32_t va) { return (void*)(uintptr_t)cb_wrap_va(va); }
+uint32_t native32_cb_guest_va(uint32_t ptr) { return cb_thunk_to_va(ptr); }
+void native32_cb_stats(uint32_t* total_out, uint32_t* veh_out) {
+    if (total_out) *total_out = (uint32_t)g_cb_total_count;
+    if (veh_out) *veh_out = (uint32_t)g_cb_veh_count;
+}
+
+static void cb_stats_atexit(void) {
+    uint32_t total = (uint32_t)g_cb_total_count, veh = (uint32_t)g_cb_veh_count;
+    uint32_t direct = total >= veh ? total - veh : 0;
+    fprintf(stderr, "[native32] callbacks: total=%u direct=%u veh=%u thunks=%ld\n",
+            total, direct, veh, (long)g_cb_count);
+}
+
+static int cb_is_proc_index(HWND h, int idx) {
+    if (idx == GWL_WNDPROC) return 1;
+    if (idx == DWLP_DLGPROC && (DWORD)GetClassLongA(h, GCW_ATOM) == 32770u) return 1;
+    return 0;
+}
+
+static ATOM WINAPI cb_RegisterClassA(const WNDCLASSA* wc) {
+    if (!wc) return RegisterClassA(NULL);
+    WNDCLASSA copy = *wc;
+    copy.lpfnWndProc = (WNDPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)wc->lpfnWndProc);
+    return RegisterClassA(&copy);
+}
+static ATOM WINAPI cb_RegisterClassW(const WNDCLASSW* wc) {
+    if (!wc) return RegisterClassW(NULL);
+    WNDCLASSW copy = *wc;
+    copy.lpfnWndProc = (WNDPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)wc->lpfnWndProc);
+    return RegisterClassW(&copy);
+}
+static ATOM WINAPI cb_RegisterClassExA(const WNDCLASSEXA* wc) {
+    if (!wc || wc->cbSize != sizeof(WNDCLASSEXA)) return RegisterClassExA(wc);
+    WNDCLASSEXA copy = *wc;
+    copy.lpfnWndProc = (WNDPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)wc->lpfnWndProc);
+    return RegisterClassExA(&copy);
+}
+static ATOM WINAPI cb_RegisterClassExW(const WNDCLASSEXW* wc) {
+    if (!wc || wc->cbSize != sizeof(WNDCLASSEXW)) return RegisterClassExW(wc);
+    WNDCLASSEXW copy = *wc;
+    copy.lpfnWndProc = (WNDPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)wc->lpfnWndProc);
+    return RegisterClassExW(&copy);
+}
+static LONG WINAPI cb_SetWindowLongA(HWND h, int idx, LONG val) {
+    int proc = cb_is_proc_index(h, idx);
+    if (proc) val = (LONG)cb_wrap_va((uint32_t)val);
+    LONG prev = SetWindowLongA(h, idx, val);
+    return proc ? (LONG)cb_unwrap_va((uint32_t)prev) : prev;
+}
+static LONG WINAPI cb_SetWindowLongW(HWND h, int idx, LONG val) {
+    int proc = cb_is_proc_index(h, idx);
+    if (proc) val = (LONG)cb_wrap_va((uint32_t)val);
+    LONG prev = SetWindowLongW(h, idx, val);
+    return proc ? (LONG)cb_unwrap_va((uint32_t)prev) : prev;
+}
+static LONG WINAPI cb_GetWindowLongA(HWND h, int idx) {
+    LONG r = GetWindowLongA(h, idx);
+    return cb_is_proc_index(h, idx) ? (LONG)cb_unwrap_va((uint32_t)r) : r;
+}
+static LONG WINAPI cb_GetWindowLongW(HWND h, int idx) {
+    LONG r = GetWindowLongW(h, idx);
+    return cb_is_proc_index(h, idx) ? (LONG)cb_unwrap_va((uint32_t)r) : r;
+}
+static DWORD WINAPI cb_SetClassLongA(HWND h, int idx, LONG val) {
+    if (idx == GCL_WNDPROC) val = (LONG)cb_wrap_va((uint32_t)val);
+    DWORD prev = SetClassLongA(h, idx, val);
+    return idx == GCL_WNDPROC ? cb_unwrap_va(prev) : prev;
+}
+static DWORD WINAPI cb_SetClassLongW(HWND h, int idx, LONG val) {
+    if (idx == GCL_WNDPROC) val = (LONG)cb_wrap_va((uint32_t)val);
+    DWORD prev = SetClassLongW(h, idx, val);
+    return idx == GCL_WNDPROC ? cb_unwrap_va(prev) : prev;
+}
+static DWORD WINAPI cb_GetClassLongA(HWND h, int idx) {
+    DWORD r = GetClassLongA(h, idx);
+    return idx == GCL_WNDPROC ? cb_unwrap_va(r) : r;
+}
+static DWORD WINAPI cb_GetClassLongW(HWND h, int idx) {
+    DWORD r = GetClassLongW(h, idx);
+    return idx == GCL_WNDPROC ? cb_unwrap_va(r) : r;
+}
+static BOOL WINAPI cb_GetClassInfoA(HINSTANCE hi, LPCSTR cls, LPWNDCLASSA wc) {
+    BOOL r = GetClassInfoA(hi, cls, wc);
+    if (r && wc) wc->lpfnWndProc = (WNDPROC)(uintptr_t)cb_unwrap_va((uint32_t)(uintptr_t)wc->lpfnWndProc);
+    return r;
+}
+static BOOL WINAPI cb_GetClassInfoW(HINSTANCE hi, LPCWSTR cls, LPWNDCLASSW wc) {
+    BOOL r = GetClassInfoW(hi, cls, wc);
+    if (r && wc) wc->lpfnWndProc = (WNDPROC)(uintptr_t)cb_unwrap_va((uint32_t)(uintptr_t)wc->lpfnWndProc);
+    return r;
+}
+static BOOL WINAPI cb_GetClassInfoExA(HINSTANCE hi, LPCSTR cls, LPWNDCLASSEXA wc) {
+    BOOL r = GetClassInfoExA(hi, cls, wc);
+    if (r && wc) wc->lpfnWndProc = (WNDPROC)(uintptr_t)cb_unwrap_va((uint32_t)(uintptr_t)wc->lpfnWndProc);
+    return r;
+}
+static BOOL WINAPI cb_GetClassInfoExW(HINSTANCE hi, LPCWSTR cls, LPWNDCLASSEXW wc) {
+    BOOL r = GetClassInfoExW(hi, cls, wc);
+    if (r && wc) wc->lpfnWndProc = (WNDPROC)(uintptr_t)cb_unwrap_va((uint32_t)(uintptr_t)wc->lpfnWndProc);
+    return r;
+}
+static LRESULT WINAPI cb_CallWindowProcA(WNDPROC prev, HWND h, UINT m, WPARAM w, LPARAM l) {
+    return CallWindowProcA((WNDPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)prev), h, m, w, l);
+}
+static LRESULT WINAPI cb_CallWindowProcW(WNDPROC prev, HWND h, UINT m, WPARAM w, LPARAM l) {
+    return CallWindowProcW((WNDPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)prev), h, m, w, l);
+}
+static INT_PTR WINAPI cb_DialogBoxParamA(HINSTANCE hi, LPCSTR tmpl, HWND p, DLGPROC fn, LPARAM init) {
+    return DialogBoxParamA(hi, tmpl, p, (DLGPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)fn), init);
+}
+static INT_PTR WINAPI cb_DialogBoxParamW(HINSTANCE hi, LPCWSTR tmpl, HWND p, DLGPROC fn, LPARAM init) {
+    return DialogBoxParamW(hi, tmpl, p, (DLGPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)fn), init);
+}
+static INT_PTR WINAPI cb_DialogBoxIndirectParamA(HINSTANCE hi, LPCDLGTEMPLATEA tmpl, HWND p, DLGPROC fn, LPARAM init) {
+    return DialogBoxIndirectParamA(hi, tmpl, p, (DLGPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)fn), init);
+}
+static INT_PTR WINAPI cb_DialogBoxIndirectParamW(HINSTANCE hi, LPCDLGTEMPLATEW tmpl, HWND p, DLGPROC fn, LPARAM init) {
+    return DialogBoxIndirectParamW(hi, tmpl, p, (DLGPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)fn), init);
+}
+static HWND WINAPI cb_CreateDialogParamA(HINSTANCE hi, LPCSTR tmpl, HWND p, DLGPROC fn, LPARAM init) {
+    return CreateDialogParamA(hi, tmpl, p, (DLGPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)fn), init);
+}
+static HWND WINAPI cb_CreateDialogParamW(HINSTANCE hi, LPCWSTR tmpl, HWND p, DLGPROC fn, LPARAM init) {
+    return CreateDialogParamW(hi, tmpl, p, (DLGPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)fn), init);
+}
+static HWND WINAPI cb_CreateDialogIndirectParamA(HINSTANCE hi, LPCDLGTEMPLATEA tmpl, HWND p, DLGPROC fn, LPARAM init) {
+    return CreateDialogIndirectParamA(hi, tmpl, p, (DLGPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)fn), init);
+}
+static HWND WINAPI cb_CreateDialogIndirectParamW(HINSTANCE hi, LPCDLGTEMPLATEW tmpl, HWND p, DLGPROC fn, LPARAM init) {
+    return CreateDialogIndirectParamW(hi, tmpl, p, (DLGPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)fn), init);
+}
+static UINT_PTR WINAPI cb_SetTimer(HWND h, UINT_PTR id, UINT elapse, TIMERPROC fn) {
+    return SetTimer(h, id, elapse, (TIMERPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)fn));
+}
+static BOOL WINAPI cb_EnumWindows(WNDENUMPROC fn, LPARAM l) {
+    return EnumWindows((WNDENUMPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)fn), l);
+}
+static BOOL WINAPI cb_EnumChildWindows(HWND p, WNDENUMPROC fn, LPARAM l) {
+    return EnumChildWindows(p, (WNDENUMPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)fn), l);
+}
+static BOOL WINAPI cb_EnumThreadWindows(DWORD tid, WNDENUMPROC fn, LPARAM l) {
+    return EnumThreadWindows(tid, (WNDENUMPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)fn), l);
+}
+static HHOOK WINAPI cb_SetWindowsHookExA(int id, HOOKPROC fn, HINSTANCE hm, DWORD tid) {
+    return SetWindowsHookExA(id, (HOOKPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)fn), hm, tid);
+}
+static HHOOK WINAPI cb_SetWindowsHookExW(int id, HOOKPROC fn, HINSTANCE hm, DWORD tid) {
+    return SetWindowsHookExW(id, (HOOKPROC)(uintptr_t)cb_wrap_va((uint32_t)(uintptr_t)fn), hm, tid);
+}
+
+static const struct { const char* name; void* fn; } g_cb_wraps[] = {
+    { "RegisterClassA", cb_RegisterClassA }, { "RegisterClassW", cb_RegisterClassW },
+    { "RegisterClassExA", cb_RegisterClassExA }, { "RegisterClassExW", cb_RegisterClassExW },
+    { "SetWindowLongA", cb_SetWindowLongA }, { "SetWindowLongW", cb_SetWindowLongW },
+    { "GetWindowLongA", cb_GetWindowLongA }, { "GetWindowLongW", cb_GetWindowLongW },
+    { "SetClassLongA", cb_SetClassLongA }, { "SetClassLongW", cb_SetClassLongW },
+    { "GetClassLongA", cb_GetClassLongA }, { "GetClassLongW", cb_GetClassLongW },
+    { "GetClassInfoA", cb_GetClassInfoA }, { "GetClassInfoW", cb_GetClassInfoW },
+    { "GetClassInfoExA", cb_GetClassInfoExA }, { "GetClassInfoExW", cb_GetClassInfoExW },
+    { "CallWindowProcA", cb_CallWindowProcA }, { "CallWindowProcW", cb_CallWindowProcW },
+    { "DialogBoxParamA", cb_DialogBoxParamA }, { "DialogBoxParamW", cb_DialogBoxParamW },
+    { "DialogBoxIndirectParamA", cb_DialogBoxIndirectParamA }, { "DialogBoxIndirectParamW", cb_DialogBoxIndirectParamW },
+    { "CreateDialogParamA", cb_CreateDialogParamA }, { "CreateDialogParamW", cb_CreateDialogParamW },
+    { "CreateDialogIndirectParamA", cb_CreateDialogIndirectParamA }, { "CreateDialogIndirectParamW", cb_CreateDialogIndirectParamW },
+    { "SetTimer", cb_SetTimer },
+    { "EnumWindows", cb_EnumWindows }, { "EnumChildWindows", cb_EnumChildWindows },
+    { "EnumThreadWindows", cb_EnumThreadWindows },
+    { "SetWindowsHookExA", cb_SetWindowsHookExA }, { "SetWindowsHookExW", cb_SetWindowsHookExW },
+};
+
+uint32_t cb_wrap_func(const char* name) {
+    if ((uintptr_t)name < 0x10000) return 0;
+    for (int i = 0; i < (int)(sizeof g_cb_wraps / sizeof g_cb_wraps[0]); i++)
+        if (!strcmp(g_cb_wraps[i].name, name)) return (uint32_t)(uintptr_t)g_cb_wraps[i].fn;
+    return 0;
+}
+
 /* Native code reaching a function of a native module that runs lifted
  * (native32_lift_in_native). cb_tramp is the Windows -> guest path: stack
  * arguments and ecx in, eax out, everything else put back, which is the C ABI
@@ -1856,7 +2141,7 @@ static int atl_thunk(CONTEXT* c, uint32_t pc) {
 static LONG CALLBACK native32_veh(EXCEPTION_POINTERS* ep) {
     EXCEPTION_RECORD* er = ep->ExceptionRecord;
     uint32_t pc = (uint32_t)(uintptr_t)er->ExceptionAddress;
-    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && getenv("PCRECOMP_FAULTTRACE")) {   /* the guest's stack at a host fault */
+    if (g_faulttrace && er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {   /* the guest's stack at a host fault */
         fprintf(stderr, "[fault] AV at %p (%08X) in %08X, guest esp %08X:", er->ExceptionAddress,
                 er->NumberParameters >= 2 ? (uint32_t)er->ExceptionInformation[1] : 0, g_cur_func, g_esp);
         for (int i = 0; i < 24 && g_esp; i++) fprintf(stderr, " %08X", MEM32(g_esp + 4 * i));
@@ -1885,6 +2170,7 @@ static LONG CALLBACK native32_veh(EXCEPTION_POINTERS* ep) {
                 t_cb_regs.r[0] = cx->Eax; t_cb_regs.r[1] = cx->Edx; t_cb_regs.r[2] = cx->Ebx;
                 t_cb_regs.r[3] = cx->Esi; t_cb_regs.r[4] = cx->Edi; t_cb_regs.r[5] = cx->Ebp;
             }
+            InterlockedIncrement(&g_cb_veh_count);
             ep->ContextRecord->Eax = pc;
             ep->ContextRecord->Eip = (DWORD)(uintptr_t)cb_tramp;
             return EXCEPTION_CONTINUE_EXECUTION;
@@ -2019,6 +2305,10 @@ void native32_init(void) {
      * the page executable and running the shipping machine code. */
     SetProcessDEPPolicy(PROCESS_DEP_ENABLE);
     InitializeCriticalSection(&g_mach);
+    InitializeCriticalSection(&g_cb_cs);
+    g_cb_cs_init = 1;
+    g_faulttrace = getenv("PCRECOMP_FAULTTRACE") != NULL;
+    if (getenv("NATIVE32_LOG_CB_STATS")) atexit(cb_stats_atexit);
     recomp_yield_hook = native32_yield;
     g_mach_tls = TlsAlloc();
     g_tslot_fls = FlsAlloc(tslot_free);

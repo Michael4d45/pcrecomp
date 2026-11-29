@@ -49,7 +49,8 @@ COND_JUMPS = {
 class LinearInstruction:
     """Lightweight instruction wrapper matching the Lifter's expected interface."""
     __slots__ = ['address', 'size', 'mnemonic', 'op_str', 'bytes', 'operands',
-                 'is_call', 'is_ret', 'is_cond_jump', 'is_uncond_jump', 'is_jump']
+                 'is_call', 'is_ret', 'is_cond_jump', 'is_uncond_jump', 'is_jump',
+                 'jump_table_targets']
 
     def __init__(self, insn):
         self.address = insn.address
@@ -63,6 +64,7 @@ class LinearInstruction:
         self.is_cond_jump = insn.mnemonic in COND_JUMPS
         self.is_uncond_jump = insn.mnemonic == 'jmp'
         self.is_jump = self.is_cond_jump or self.is_uncond_jump
+        self.jump_table_targets = None
 
     @property
     def end_address(self):
@@ -151,6 +153,19 @@ def linear_disassemble_function(md, code_data, code_start, func_start, func_end,
                 if target and func_start <= target < func_end:
                     leaders.add(target)
                     over = target
+                elif target is None:
+                    # Resolve static jump-table arms (`jmp [reg*4 + table]`)
+                    # across the full code section so tables that dispatch to
+                    # external tail-call functions (e.g. THIS_COD span handlers
+                    # below func_start) are still recognized as resolved tables
+                    # without triggering label_all.
+                    arms = _jump_table(insn, code_data, code_start,
+                                       code_start, code_start + len(code_data))
+                    if arms:
+                        li.jump_table_targets = tuple(sorted(set(arms)))
+                        for arm in li.jump_table_targets:
+                            if func_start <= arm < func_end and (reached is None or arm in reached):
+                                leaders.add(arm)
                 # Next instruction (if any) is a new leader
                 leaders.add(li.end_address)
 
@@ -382,14 +397,30 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     #
     # indirect_targets: the caller KNOWS every local target of this body's
     # indirect jumps (jump-table arms, entry-vector labels -- all already in
-    # `leaders`). Then only real leaders get labels and the switch lists just
-    # those targets. Labelling every instruction makes each one a join point,
-    # and the optimiser can keep nothing in registers across any of them:
-    # Gunman's span drawer ran slower as one body than as seven tail calls
-    # until this. None = unknown targets, label everything, as before.
-    has_indirect = any(i.is_uncond_jump and i.get_branch_target() is None
-                       for i in instructions)
+    # `leaders`). When omitted, if EVERY indirect jump in this body is either a
+    # resolved static jump table (jump_table_targets from linear_disassemble_function)
+    # or an IAT import thunk (`jmp [iat_slot]`), derive the exact local targets
+    # automatically so only real leaders get labels and cross-block flag analysis
+    # (and the C compiler's optimizer) can see the real CFG.
+    inds = [i for i in instructions if i.is_uncond_jump and i.get_branch_target() is None]
+    has_indirect = bool(inds)
+    if has_indirect and indirect_targets is None:
+        all_resolved = True
+        auto_targets = set()
+        for ind in inds:
+            if lift32._is_iat_jmp(ind, lifter.iat_map):
+                continue
+            jt = getattr(ind, 'jump_table_targets', None)
+            if jt:
+                auto_targets.update(a for a in jt if a in addrs)
+            else:
+                all_resolved = False
+                break
+        if all_resolved:
+            indirect_targets = auto_targets
     label_all = has_indirect and indirect_targets is None
+    if indirect_targets is not None:
+        leaders = set(leaders) | (set(indirect_targets) & addrs)
 
     # A body can hold code BELOW its entry: a branch back to a block the
     # compiler (or an assembly programmer) put before the label. The C runs in
@@ -401,12 +432,13 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
 
     # A branch target is a join point: the lifter's static flag state describes
     # the textually preceding instruction, not the flags a jump arrives with.
-    # Carried across the label, `cmp ebx,0x102; jae L` reached L's `jbe` as the
-    # TEST_Z of an unrelated `and` just above it (Nocturne's window procedure
-    # never saw a WM_CHAR). Forget it there; the jcc reads _flag_k at runtime.
+    # Cross-block forward dataflow (lift32.analyze_flags_cfg) computes the exact
+    # reaching flag kind/width at every block leader when all incoming paths agree;
+    # otherwise it resets to None so the jcc reads _flag_k at runtime.
     targets = ({t for i in instructions if i.is_jump
                 for t in [i.get_branch_target()] if t is not None}
-               | set(eh) | set(aliases) | set(shared or ()))
+               | set(eh) | set(aliases) | set(shared or ())
+               | (set(indirect_targets) & addrs if indirect_targets is not None else set()))
 
     # A gap inside the body: instruction k can fall through, but the next one
     # emitted is not at its end, because the extent walk stopped there (a
@@ -450,6 +482,28 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     leaders = set(leaders) | push_ret
     targets |= push_ret
 
+    # Identify fused `push label; jmp ext_func` pairs ahead of CFG flag analysis
+    # so the CFG matches emitted control flow 1-to-1.
+    fused_pairs = {}
+    k = 0
+    while k < len(instructions):
+        nxt = instructions[k + 1] if k + 1 < len(instructions) else None
+        ret = (None if (nxt is not None and shared is not None and nxt.address in shared)
+               else push_return_label(instructions[k], nxt, leaders, body_addrs))
+        if ret is not None:
+            fused_pairs[k] = ret
+            k += 2
+            continue
+        k += 1
+
+    entry_addrs = {va} | set(eh) | set(aliases) | set(shared or ()) | push_ret
+    live_out, block_in_state = lift32.analyze_flags_cfg(
+        instructions, leaders, entry_addrs,
+        gaps=gaps, indirect_targets=indirect_targets, label_all=label_all,
+        push_ret=push_ret, push_ret_far=push_ret_far, body_addrs=body_addrs,
+        fused_pairs=fused_pairs, dos=lifter.dos, call_pop=lifter.call_pop,
+        iat_map=lifter.iat_map)
+
     lifter._branch_targets = targets | leaders
     lifter._body_addrs = addrs
     skip = False
@@ -457,7 +511,12 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
         if label_all or insn.address in leaders:
             lines.append(f'L_{insn.address:08X}:')
             if label_all or insn.address in targets:
-                lifter._flag_state = None
+                st = block_in_state.get(insn.address)
+                if st is not None:
+                    lifter._flag_state = (st[0], "_flag_a, _flag_b")
+                    lifter._flag_width = st[1]
+                else:
+                    lifter._flag_state = None
         if skip:
             skip = False
             continue
@@ -465,14 +524,13 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
         # R_GenerateSpans reaches TrailingEdge this way). A lifted callee
         # returns to its C caller whatever address was pushed, so lifting the
         # jmp as a tail call ended the span loop at the first trailing edge.
-        nxt = instructions[k + 1] if k + 1 < len(instructions) else None
-        ret = (None if (nxt is not None and shared is not None and nxt.address in shared)
-               else push_return_label(insn, nxt, leaders, body_addrs))
-        if ret is not None:
-            tgt = nxt.get_branch_target()
+        if k in fused_pairs:
+            ret = fused_pairs[k]
+            tgt = instructions[k + 1].get_branch_target()
             call = (f'RECOMP_CALL(sub_{tgt:08X});' if lifter.lifted is None or tgt in lifter.lifted
                     else f'RECOMP_ICALL(0x{tgt:08X}u);')
             lines.append(f"    {call} RECOMP_FLAGS_IN(); goto L_{ret:08X}; /* 0x{insn.address:08X}: push 0x{ret:08X}; jmp 0x{tgt:08X} */")
+            lifter._flag_state = None
             skip = True
             continue
         # A branch back to an earlier instruction of this body is a loop:
@@ -485,7 +543,7 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
                 lines.append(f'    if (MEM32(esp) == 0x{t:08X}u) {{ esp += 4; goto L_{t:08X}; }} /* push 0x{t:08X}; ret */')
             for t in sorted(push_ret_far):
                 lines.append(f'    if (MEM32(esp) == 0x{t:08X}u) {{ esp += 4; RECOMP_FLAGS_OUT(); RECOMP_ITAIL(0x{t:08X}u); return; }} /* push 0x{t:08X}; ret */')
-        for line in lifter.lift_instruction(insn):
+        for line in lifter.lift_instruction(insn, live_flags=live_out[k]):
             if lifter._ss_fn:   # pushes and pops through ss's base (recomp_types.h PUSH32_SS)
                 line = (line.replace('PUSH32(esp,', 'PUSH32_SS(esp,').replace('PUSH16(esp,', 'PUSH16_SS(esp,')
                         .replace('POP32(esp,', 'POP32_SS(esp,').replace('POP32_VAL(esp)', 'POP32_SS_VAL(esp)')
@@ -521,20 +579,21 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     indirect = [i for i, l in enumerate(lines)
                 if 'RECOMP_ITAIL(' in l and 'RECOMP_ITAIL(0x' not in l]
     if (indirect or eh or aliases) and defined:
-        for i in indirect:
-            m = re.search(r'RECOMP_ITAIL\((.+?)\);\s*return;', lines[i])
-            if m:
-                lines[i] = ('    { _itail_tgt = (uint32_t)(%s); goto _ljump; }'
-                            % m.group(1))
-        lines.append('  _ljump:')
-        lines.append('    switch (_itail_tgt) {')
         cases = ([] if not indirect else defined if indirect_targets is None else
                  [lbl for lbl in defined if int(lbl[2:], 16) in indirect_targets])
         cases = sorted(set(cases) | {f'L_{a:08X}' for a in eh} | {f'L_{a:08X}' for a in aliases})
-        for lbl in cases:
-            lines.append(f'      case 0x{int(lbl[2:], 16):08X}u: goto {lbl};')
-        lines.append('      default: RECOMP_ITAIL(_itail_tgt); return;')
-        lines.append('    }')
+        if cases or eh or aliases:
+            for i in indirect:
+                m = re.search(r'RECOMP_ITAIL\((.+?)\);\s*return;', lines[i])
+                if m:
+                    lines[i] = ('    { _itail_tgt = (uint32_t)(%s); goto _ljump; }'
+                                % m.group(1))
+            lines.append('  _ljump:')
+            lines.append('    switch (_itail_tgt) {')
+            for lbl in cases:
+                lines.append(f'      case 0x{int(lbl[2:], 16):08X}u: goto {lbl};')
+            lines.append('      default: RECOMP_ITAIL(_itail_tgt); return;')
+            lines.append('    }')
 
     # A `goto L_x` whose label is outside this body (the disassembly split a
     # function the compiler did not) has to become a real tail call.

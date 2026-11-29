@@ -421,5 +421,6 @@ uint32_t codepage_func(const char* name) {   /* extern for the selftest */
 /* GetProcAddress, for a guest that finds these at run time. */
 static FARPROC WINAPI cp_GetProcAddress(HMODULE h, LPCSTR name) {
     uint32_t va = codepage_func(name);
+    if (!va) va = cb_wrap_func(name);
     return va ? (FARPROC)(uintptr_t)va : GetProcAddress(h, name);
 }
