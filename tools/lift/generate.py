@@ -506,10 +506,14 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
 
     # With RECOMP_LOCAL_REGS every exit writes the registers back (the macro
     # is empty otherwise), including a body that runs off its closing brace.
+    # In a function with an EH frame, a resolved RECOMP_ITAIL returns directly
+    # via RECOMP_TAIL_CALL, so use RECOMP_ITAIL_EH to pop _ehf before jumping.
     leave = 'RECOMP_EH_LEAVE(); ' if eh else ''
     lines.append(f'    {leave}RECOMP_REGS_OUT();')
     lines.append('}')
     out = re.sub(r'\breturn;', '{ %sRECOMP_REGS_OUT(); return; }' % leave, '\n'.join(lines))
+    if eh:
+        out = out.replace('RECOMP_ITAIL(', 'RECOMP_ITAIL_EH(')
     # x87 slots through _ST(i)/_STI(i) (recomp_types.h): the ring's st(i),
     # or under RECOMP_X87_LOCAL a local while the function pushed it
     out = re.sub(r'(?<![\w])_st\[(\d+)\]', r'_ST(\1)', out)

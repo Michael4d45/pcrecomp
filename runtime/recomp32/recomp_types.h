@@ -470,25 +470,29 @@ static inline uint16_t _pop16_ss(uint32_t *sp) { uint16_t v = MEM16(SS_BASE + *s
  * locals -- so recording which *kind* of instruction wrote them is enough to
  * evaluate any condition exactly, wherever the branch turns up.
  */
+/* Ordered so hot kinds pack into contiguous ranges for the inline condition
+ * fast paths: k <= FK_DEC is subtraction (CMP/DEC/NONE), k == FK_TEST is
+ * bit-test/logic, k <= FK_INC is addition (ADD/INC), and k >= FK_BT is rare
+ * and routed to recomp_cond_slow(). FK_NONE (0), FK_CMP (1), FK_TEST (3) and
+ * FK_EFLAGS (8) keep their original values. */
 enum {
     FK_NONE = 0,
-    FK_CMP,     /* cmp, sub       -- a - b            */
-    FK_ADD,     /* add            -- a + b            */
-    FK_TEST,    /* and/or/xor/test/shift -- a & b     */
-    FK_BT,      /* bt             -- CF = bit b of a  */
-    FK_FCOM,    /* fcom           -- a is -1/0/1, 2 = unordered */
+    FK_CMP  = 1, /* cmp, sub       -- a - b            */
     /* INC and DEC are ADD and SUB that do NOT write CF. No condition can tell
      * them apart (a jcc reading CF after an inc is reading a flag the
-     * instruction never wrote), but PUSHFD can: it has to report the carry
-     * that was already there rather than the one the addition would have
-     * produced. */
-    FK_INC,     /* inc            -- a + b, CF preserved */
-    FK_DEC,     /* dec            -- a - b, CF preserved */
+     * instruction never wrote), but PUSHFD and carry-reading jccs after them
+     * (recomp_cond_*_cf) preserve the prior carry. */
+    FK_DEC  = 2, /* dec            -- a - b, CF preserved */
+    FK_TEST = 3, /* and/or/xor/test/shift -- a & b     */
+    FK_ADD  = 4, /* add            -- a + b            */
+    FK_INC  = 5, /* inc            -- a + b, CF preserved */
+    FK_BT   = 6, /* bt             -- CF = bit b of a  */
+    FK_FCOM = 7, /* fcom           -- a is -1/0/1, 2 = unordered */
     /* The flags as a literal word, from POPFD. Nothing is derived: every flag
      * is read from its own bit. The lazy triple cannot express an arbitrary
      * combination of flags, and a program that restores a saved EFLAGS is
      * asking for exactly that. */
-    FK_EFLAGS
+    FK_EFLAGS = 8
 };
 
 /* A NARROW setter's kind carries its left-align shift (24 for 8-bit, 16 for
@@ -507,20 +511,43 @@ enum {
     CC_A, CC_AE, CC_B, CC_BE, CC_O, CC_NO, CC_P, CC_NP
 };
 
+#ifdef _MSC_VER
+#define RECOMP_NOINLINE static __declspec(noinline)
+#else
+#define RECOMP_NOINLINE static __attribute__((noinline, cold, unused))
+#endif
+
 static inline uint32_t recomp_parity8(uint8_t v);
 
-static inline int recomp_cond(uint32_t kind, uint32_t a, uint32_t b, int cc) {
+/* Cold fallback for rare kinds (FK_EFLAGS, FK_FCOM, FK_BT) and rare conditions
+ * (CC_O, CC_NO, CC_P, CC_NP). Kept out of line so the per-condition fast paths
+ * below stay small enough for MSVC /O2 and GCC/Clang to inline into large
+ * lifted functions; parity is computed only for CC_P / CC_NP. */
+RECOMP_NOINLINE int recomp_cond_slow(uint32_t kind, uint32_t a, uint32_t b, int cc) {
     uint32_t r, sh = FK_SHIFT(kind);
-    int zf, sf, cf, of, pf;
+    int zf, sf, cf, of;
 
     kind = FK_KIND(kind);
     if (kind == FK_EFLAGS) {
-        cf = (int)(a & 1u);
-        pf = (int)((a >> 2) & 1u);
-        zf = (int)((a >> 6) & 1u);
-        sf = (int)((a >> 7) & 1u);
-        of = (int)((a >> 11) & 1u);
-        goto decide;
+        switch (cc) {
+        case CC_E:   return (int)((a >> 6) & 1u);
+        case CC_NE:  return !((a >> 6) & 1u);
+        case CC_S:   return (int)((a >> 7) & 1u);
+        case CC_NS:  return !((a >> 7) & 1u);
+        case CC_G:   return !((a >> 6) & 1u) && (((a >> 7) & 1u) == ((a >> 11) & 1u));
+        case CC_GE:  return ((a >> 7) & 1u) == ((a >> 11) & 1u);
+        case CC_L:   return ((a >> 7) & 1u) != ((a >> 11) & 1u);
+        case CC_LE:  return ((a >> 6) & 1u) || (((a >> 7) & 1u) != ((a >> 11) & 1u));
+        case CC_A:   return !(a & 1u) && !((a >> 6) & 1u);
+        case CC_AE:  return !(a & 1u);
+        case CC_B:   return (int)(a & 1u);
+        case CC_BE:  return (a & 1u) || ((a >> 6) & 1u);
+        case CC_O:   return (int)((a >> 11) & 1u);
+        case CC_NO:  return !((a >> 11) & 1u);
+        case CC_P:   return (int)((a >> 2) & 1u);
+        case CC_NP:  return !((a >> 2) & 1u);
+        default:     return 0;
+        }
     }
 
     if (kind == FK_FCOM) {
@@ -547,7 +574,7 @@ static inline int recomp_cond(uint32_t kind, uint32_t a, uint32_t b, int cc) {
     case FK_ADD:
     case FK_INC:                          /* CF here is the ADD's; after INC the
                                              real CF is the preserved one --
-                                             see recomp_cond_cf */
+                                             see recomp_cond_*_cf */
         r  = a + b;
         cf = (r < a);
         of = (int)((~(a ^ b) & (a ^ r)) >> 31);
@@ -570,9 +597,7 @@ static inline int recomp_cond(uint32_t kind, uint32_t a, uint32_t b, int cc) {
     }
     zf = (r == 0);
     sf = (int)(r >> 31);
-    pf = (int)recomp_parity8((uint8_t)(r >> sh));
 
-decide:
     switch (cc) {
     case CC_E:   return zf;
     case CC_NE:  return !zf;
@@ -588,31 +613,162 @@ decide:
     case CC_BE:  return cf || zf;
     case CC_O:   return of;
     case CC_NO:  return !of;
-    case CC_P:   return pf;
-    case CC_NP:  return !pf;
+    case CC_P:   return (int)recomp_parity8((uint8_t)(r >> sh));
+    case CC_NP:  return !recomp_parity8((uint8_t)(r >> sh));
+    default:     return 0;
     }
-    return 0;
 }
 
-/* recomp_cond, with the carry that inc/dec PRESERVE. `cmp; inc; jae` reads
- * the cmp's CF, which the lifted code still has in _cf; deriving it from the
- * inc's operands is wrong (it corrupted MSVC 6's small-block heap). */
+/* Per-condition fast paths: compute only the 1-2 flags cc reads, never call
+ * recomp_parity8(), and hand rare kinds to recomp_cond_slow(). */
+static inline int recomp_cond_e(uint32_t kind, uint32_t a, uint32_t b) {
+    uint32_t k = FK_KIND(kind);
+    if (k <= FK_DEC)  return a == b;
+    if (k == FK_TEST) return (a & b) == 0;
+    if (k <= FK_INC)  return (uint32_t)(a + b) == 0;
+    return recomp_cond_slow(kind, a, b, CC_E);
+}
+
+static inline int recomp_cond_ne(uint32_t kind, uint32_t a, uint32_t b) {
+    return !recomp_cond_e(kind, a, b);
+}
+
+static inline int recomp_cond_s(uint32_t kind, uint32_t a, uint32_t b) {
+    uint32_t k = FK_KIND(kind);
+    if (k <= FK_DEC)  return ((a - b) >> 31) != 0;
+    if (k == FK_TEST) return ((a & b) >> 31) != 0;
+    if (k <= FK_INC)  return ((a + b) >> 31) != 0;
+    return recomp_cond_slow(kind, a, b, CC_S);
+}
+
+static inline int recomp_cond_ns(uint32_t kind, uint32_t a, uint32_t b) {
+    uint32_t k = FK_KIND(kind);
+    if (k <= FK_DEC)  return ((a - b) >> 31) == 0;
+    if (k == FK_TEST) return ((a & b) >> 31) == 0;
+    if (k <= FK_INC)  return ((a + b) >> 31) == 0;
+    return recomp_cond_slow(kind, a, b, CC_NS);
+}
+
+static inline int recomp_cond_l(uint32_t kind, uint32_t a, uint32_t b) {
+    uint32_t k = FK_KIND(kind);
+    if (k <= FK_DEC)  return (int32_t)a < (int32_t)b;
+    if (k == FK_TEST) return ((a & b) >> 31) != 0;
+    return recomp_cond_slow(kind, a, b, CC_L);
+}
+
+static inline int recomp_cond_ge(uint32_t kind, uint32_t a, uint32_t b) {
+    uint32_t k = FK_KIND(kind);
+    if (k <= FK_DEC)  return (int32_t)a >= (int32_t)b;
+    if (k == FK_TEST) return ((a & b) >> 31) == 0;
+    return recomp_cond_slow(kind, a, b, CC_GE);
+}
+
+static inline int recomp_cond_le(uint32_t kind, uint32_t a, uint32_t b) {
+    uint32_t k = FK_KIND(kind);
+    if (k <= FK_DEC)  return (int32_t)a <= (int32_t)b;
+    if (k == FK_TEST) return (((a & b) - 1u) >= 0x7FFFFFFFu);
+    return recomp_cond_slow(kind, a, b, CC_LE);
+}
+
+static inline int recomp_cond_g(uint32_t kind, uint32_t a, uint32_t b) {
+    uint32_t k = FK_KIND(kind);
+    if (k <= FK_DEC)  return (int32_t)a > (int32_t)b;
+    if (k == FK_TEST) return (((a & b) - 1u) < 0x7FFFFFFFu);
+    return recomp_cond_slow(kind, a, b, CC_G);
+}
+
+/* Carry-reading conditions with preserved CF after inc/dec (`cmp; inc; jae`
+ * reads the cmp's CF in _cf; deriving it from inc's operands corrupted MSVC 6's
+ * small-block heap). */
+static inline int recomp_cond_b_cf(uint32_t kind, uint32_t a, uint32_t b, uint32_t cf) {
+    uint32_t k = FK_KIND(kind);
+    if (k <= FK_CMP)  return a < b;
+    if (k == FK_TEST) return 0;
+    if (k == FK_ADD)  return (uint32_t)(a + b) < a;
+    if (k == FK_DEC || k == FK_INC) return cf != 0;
+    return recomp_cond_slow(kind, a, b, CC_B);
+}
+
+static inline int recomp_cond_ae_cf(uint32_t kind, uint32_t a, uint32_t b, uint32_t cf) {
+    return !recomp_cond_b_cf(kind, a, b, cf);
+}
+
+static inline int recomp_cond_be_cf(uint32_t kind, uint32_t a, uint32_t b, uint32_t cf) {
+    uint32_t k = FK_KIND(kind);
+    if (k <= FK_CMP)  return a <= b;
+    if (k == FK_DEC)  return cf != 0 || a == b;
+    if (k == FK_TEST) return (a & b) == 0;
+    if (k == FK_ADD)  { uint32_t r = a + b; return r == 0 || r < a; }
+    if (k == FK_INC)  return cf != 0 || (uint32_t)(a + b) == 0;
+    return recomp_cond_slow(kind, a, b, CC_BE);
+}
+
+static inline int recomp_cond_a_cf(uint32_t kind, uint32_t a, uint32_t b, uint32_t cf) {
+    return !recomp_cond_be_cf(kind, a, b, cf);
+}
+
+static inline int recomp_cond_b(uint32_t kind, uint32_t a, uint32_t b) {
+    uint32_t k = FK_KIND(kind);
+    if (k <= FK_DEC)  return a < b;
+    if (k == FK_TEST) return 0;
+    if (k <= FK_INC)  return (uint32_t)(a + b) < a;
+    return recomp_cond_slow(kind, a, b, CC_B);
+}
+
+static inline int recomp_cond_ae(uint32_t kind, uint32_t a, uint32_t b) {
+    return !recomp_cond_b(kind, a, b);
+}
+
+static inline int recomp_cond_be(uint32_t kind, uint32_t a, uint32_t b) {
+    uint32_t k = FK_KIND(kind);
+    if (k <= FK_DEC)  return a <= b;
+    if (k == FK_TEST) return (a & b) == 0;
+    if (k <= FK_INC)  { uint32_t r = a + b; return r == 0 || r < a; }
+    return recomp_cond_slow(kind, a, b, CC_BE);
+}
+
+static inline int recomp_cond_a(uint32_t kind, uint32_t a, uint32_t b) {
+    return !recomp_cond_be(kind, a, b);
+}
+
+static inline int recomp_cond(uint32_t kind, uint32_t a, uint32_t b, int cc) {
+    switch (cc) {
+    case CC_E:  return recomp_cond_e(kind, a, b);
+    case CC_NE: return recomp_cond_ne(kind, a, b);
+    case CC_S:  return recomp_cond_s(kind, a, b);
+    case CC_NS: return recomp_cond_ns(kind, a, b);
+    case CC_L:  return recomp_cond_l(kind, a, b);
+    case CC_GE: return recomp_cond_ge(kind, a, b);
+    case CC_LE: return recomp_cond_le(kind, a, b);
+    case CC_G:  return recomp_cond_g(kind, a, b);
+    case CC_B:  return recomp_cond_b(kind, a, b);
+    case CC_AE: return recomp_cond_ae(kind, a, b);
+    case CC_BE: return recomp_cond_be(kind, a, b);
+    case CC_A:  return recomp_cond_a(kind, a, b);
+    default:    return recomp_cond_slow(kind, a, b, cc);
+    }
+}
+
 /* x87 compare outcome: -1 less, 0 equal, 1 greater, 2 unordered (a NaN). */
 #define FPU_CMP(x, y) ((x) < (y) ? -1 : (x) > (y) ? 1 : (x) == (y) ? 0 : 2)
 
 static inline int recomp_cond_cf(uint32_t kind, uint32_t a, uint32_t b, int cc,
                                  uint32_t cf) {
-    if ((FK_KIND(kind) == FK_INC || FK_KIND(kind) == FK_DEC) &&
-        (cc == CC_B || cc == CC_AE || cc == CC_A || cc == CC_BE)) {
-        int zf = recomp_cond(kind, a, b, CC_E);
-        switch (cc) {
-        case CC_B:  return cf != 0;
-        case CC_AE: return cf == 0;
-        case CC_A:  return cf == 0 && !zf;
-        default:    return cf != 0 || zf;
-        }
+    switch (cc) {
+    case CC_E:  return recomp_cond_e(kind, a, b);
+    case CC_NE: return recomp_cond_ne(kind, a, b);
+    case CC_S:  return recomp_cond_s(kind, a, b);
+    case CC_NS: return recomp_cond_ns(kind, a, b);
+    case CC_L:  return recomp_cond_l(kind, a, b);
+    case CC_GE: return recomp_cond_ge(kind, a, b);
+    case CC_LE: return recomp_cond_le(kind, a, b);
+    case CC_G:  return recomp_cond_g(kind, a, b);
+    case CC_B:  return recomp_cond_b_cf(kind, a, b, cf);
+    case CC_AE: return recomp_cond_ae_cf(kind, a, b, cf);
+    case CC_BE: return recomp_cond_be_cf(kind, a, b, cf);
+    case CC_A:  return recomp_cond_a_cf(kind, a, b, cf);
+    default:    return recomp_cond_slow(kind, a, b, cc);
     }
-    return recomp_cond(kind, a, b, cc);
 }
 
 /* CF as adc/sbb read it: derived from an add/sub/cmp's operands (which do
@@ -1442,15 +1598,17 @@ RECOMP_WEAK void (*recomp_trap_hook)(uint32_t code, uint32_t va);
  * contains setjmp (RECOMP_EH_FRAME), so Linux hosts should build with clang:
  * without a real jmp, THIS_COD's ITAIL chains overflow the C stack. */
 /* A lifted RECOMP_ITAIL is always followed by a return (lift32, generate),
- * so the call may return for it. The registers are already out, so skipping
- * the caller's RECOMP_REGS_IN/OUT changes nothing. */
+ * so the call may return for it directly. The registers are already out, so
+ * skipping the caller's RECOMP_REGS_IN/OUT changes nothing -- and on MSVC /O2
+ * returning right after (fn)() lets the compiler emit a real sibling tail jump
+ * (`jmp ecx`) instead of pushing a host stack frame per THIS_COD span. */
 #if defined(__clang__) && defined(__has_attribute)
 #if __has_attribute(musttail)
 #define RECOMP_TAIL_CALL(fn) __attribute__((musttail)) return (fn)()
 #endif
 #endif
 #ifndef RECOMP_TAIL_CALL
-#define RECOMP_TAIL_CALL(fn) do { (fn)(); RECOMP_REGS_IN(); } while (0)
+#define RECOMP_TAIL_CALL(fn) do { (fn)(); return; } while (0)
 #endif
 #ifdef _MSC_VER
 static __declspec(noinline) void recomp_itail_miss(uint32_t va) {
@@ -1459,15 +1617,17 @@ static __attribute__((noinline, cold, unused)) void recomp_itail_miss(uint32_t v
 #endif
     fprintf(stderr, "ITAIL: unresolved VA 0x%08X from 0x%08X\n", va, g_cur_func);
 }
-#define RECOMP_ITAIL(target_va) do { \
+#define RECOMP_ITAIL_P(target_va, eh_leave) do { \
     uint32_t _va = (uint32_t)(target_va); \
     RECOMP_ICALL_TRACE(_va); \
     recomp_func_t _fn = RECOMP_RESOLVE_SITE(_va); \
-    if (_fn) { RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); RECOMP_TAIL_CALL(_fn); } \
+    if (_fn) { eh_leave; RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); RECOMP_TAIL_CALL(_fn); } \
     else if (_va == RECOMP_RETADDR) { /* setjmp and friends return by jumping \
         to the saved return address; that is a return, not a missing target. */ } \
     else if (!RECOMP_EH_MISS(_va)) recomp_itail_miss(_va); \
 } while(0)
+#define RECOMP_ITAIL(target_va)    RECOMP_ITAIL_P(target_va, (void)0)
+#define RECOMP_ITAIL_EH(target_va) RECOMP_ITAIL_P(target_va, RECOMP_EH_LEAVE())
 
 /* `push target; ret` (Lifter dos=True): a jump to a computed address. Its own
  * name, so generate.py does not take it for an intra-function indirect jump. */

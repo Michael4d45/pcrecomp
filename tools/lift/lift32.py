@@ -147,6 +147,24 @@ COND_CODE = {
     'jp': 'CC_P', 'jpe': 'CC_P', 'jnp': 'CC_NP', 'jpo': 'CC_NP',
 }
 
+# Per-condition inline fast-path helpers in recomp_types.h: (helper, needs_cf).
+# Calling the specialized helper directly lets MSVC /O2 inline the 5-line check
+# without seeing the 16-way dispatch switch, and keeps _cf dead on non-carry
+# branches. Rare conditions (jo/jno/jp/jnp) fall through to recomp_cond_slow.
+COND_HELPER = {
+    'je':   ('recomp_cond_e',     False), 'jz':   ('recomp_cond_e',     False),
+    'jne':  ('recomp_cond_ne',    False), 'jnz':  ('recomp_cond_ne',    False),
+    'js':   ('recomp_cond_s',     False), 'jns':  ('recomp_cond_ns',    False),
+    'jl':   ('recomp_cond_l',     False), 'jnge': ('recomp_cond_l',     False),
+    'jge':  ('recomp_cond_ge',    False), 'jnl':  ('recomp_cond_ge',    False),
+    'jle':  ('recomp_cond_le',    False), 'jng':  ('recomp_cond_le',    False),
+    'jg':   ('recomp_cond_g',     False), 'jnle': ('recomp_cond_g',     False),
+    'jb':   ('recomp_cond_b_cf',  True),  'jnae': ('recomp_cond_b_cf',  True), 'jc':  ('recomp_cond_b_cf',  True),
+    'jae':  ('recomp_cond_ae_cf', True),  'jnb':  ('recomp_cond_ae_cf', True), 'jnc': ('recomp_cond_ae_cf', True),
+    'jbe':  ('recomp_cond_be_cf', True),  'jna':  ('recomp_cond_be_cf', True),
+    'ja':   ('recomp_cond_a_cf',  True),  'jnbe': ('recomp_cond_a_cf',  True),
+}
+
 
 # Setcc follows same pattern
 SETCC_MAP = {f'set{k[1:]}': v for k, v in COND_MAP.items()}
@@ -683,10 +701,15 @@ class Lifter:
 
         if self._flag_state is None:
             # Reached from blocks with different flag-setters: decide at runtime.
+            helper = COND_HELPER.get(jform)
+            if helper:
+                fn, needs_cf = helper
+                if needs_cf:
+                    return f"{fn}(_flag_k, _flag_a, _flag_b, _cf)"
+                return f"{fn}(_flag_k, _flag_a, _flag_b)"
             cc = COND_CODE.get(jform)
             if cc:
-                # _cf rides along: after inc/dec the carry is the preserved one
-                return f"recomp_cond_cf(_flag_k, _flag_a, _flag_b, {cc}, _cf)"
+                return f"recomp_cond_slow(_flag_k, _flag_a, _flag_b, {cc})"
             return f"/* no flag state for {mnem} */ _cf"
 
         setter, ops = self._flag_state
@@ -700,7 +723,7 @@ class Lifter:
         # Gunman module that links the CRT.
         if setter in ('inc', 'dec') and jform in ('jb', 'jae', 'ja', 'jbe'):
             zf = (f"CMP_EQ({ops})" if setter == 'dec'
-                  else f"recomp_cond(_flag_k, {ops}, CC_E)")
+                  else "((uint32_t)(_flag_a + _flag_b) == 0)")
             return {'jb': "(_cf != 0)", 'jae': "(_cf == 0)",
                     'ja': f"(_cf == 0 && !{zf})", 'jbe': f"(_cf != 0 || {zf})"}[jform]
 
@@ -723,13 +746,24 @@ class Lifter:
                 return pf if jform == 'jp' else f"(!{pf})"
 
         if setter == 'eflags':
-            # an EFLAGS image (sahf): PF is bit 2; the rest recomp_cond decodes
-            if jform in ('jp', 'jnp'):
-                pf = "((_flag_a >> 2) & 1u)"
-                return pf if jform == 'jp' else f"(!{pf})"
+            # an EFLAGS image (sahf/popfd/comisd/etc.): read the flag bits directly
+            eflags_direct = {
+                'je':   "((_flag_a >> 6) & 1u)",        'jz':   "((_flag_a >> 6) & 1u)",
+                'jne':  "(!((_flag_a >> 6) & 1u))",     'jnz':  "(!((_flag_a >> 6) & 1u))",
+                'jb':   "(_flag_a & 1u)",               'jnae': "(_flag_a & 1u)", 'jc': "(_flag_a & 1u)",
+                'jae':  "(!(_flag_a & 1u))",            'jnb':  "(!(_flag_a & 1u))", 'jnc': "(!(_flag_a & 1u))",
+                'jbe':  "((_flag_a & 0x41u) != 0)",     'jna':  "((_flag_a & 0x41u) != 0)",
+                'ja':   "((_flag_a & 0x41u) == 0)",     'jnbe': "((_flag_a & 0x41u) == 0)",
+                'js':   "((_flag_a >> 7) & 1u)",        'jns':  "(!((_flag_a >> 7) & 1u))",
+                'jo':   "((_flag_a >> 11) & 1u)",       'jno':  "(!((_flag_a >> 11) & 1u))",
+                'jp':   "((_flag_a >> 2) & 1u)",        'jpe':  "((_flag_a >> 2) & 1u)",
+                'jnp':  "(!((_flag_a >> 2) & 1u))",     'jpo':  "(!((_flag_a >> 2) & 1u))",
+            }
+            if jform in eflags_direct:
+                return eflags_direct[jform]
             cc = COND_CODE.get(jform)
             if cc:
-                return f"recomp_cond(FK_EFLAGS, _flag_a, 0, {cc})"
+                return f"recomp_cond_slow(FK_EFLAGS, _flag_a, 0, {cc})"
             return f"/* eflags: unmapped {mnem} */ 0"
 
         if setter == 'cmp':
@@ -773,15 +807,31 @@ class Lifter:
             # asked "was that 1?" instead. Treasure Cove opens its resource DLL,
             # tests the handle exactly that way, and put up "Could not find
             # Resource File!" over a file it had just opened successfully.
-            #
-            # There is no macro to reach for: ZF and SF could be written against
-            # the sum, but CF and OF need both operands and the direction. The
-            # runtime derivation already knows all of that from FK_ADD/FK_INC.
-            jcc = (mnem.replace('cmov', 'j', 1) if mnem.startswith('cmov')
-                   else ('j' + mnem[3:] if mnem.startswith('set') else mnem))
-            cc = COND_CODE.get(jcc)
+            add_direct = {
+                'je':  "((uint32_t)(_flag_a + _flag_b) == 0)",
+                'jz':  "((uint32_t)(_flag_a + _flag_b) == 0)",
+                'jne': "((uint32_t)(_flag_a + _flag_b) != 0)",
+                'jnz': "((uint32_t)(_flag_a + _flag_b) != 0)",
+                'js':  "((((uint32_t)(_flag_a + _flag_b)) >> 31) != 0)",
+                'jns': "((((uint32_t)(_flag_a + _flag_b)) >> 31) == 0)",
+                'jb':  "((uint32_t)(_flag_a + _flag_b) < (uint32_t)_flag_a)",
+                'jnae':"((uint32_t)(_flag_a + _flag_b) < (uint32_t)_flag_a)",
+                'jc':  "((uint32_t)(_flag_a + _flag_b) < (uint32_t)_flag_a)",
+                'jae': "((uint32_t)(_flag_a + _flag_b) >= (uint32_t)_flag_a)",
+                'jnb': "((uint32_t)(_flag_a + _flag_b) >= (uint32_t)_flag_a)",
+                'jnc': "((uint32_t)(_flag_a + _flag_b) >= (uint32_t)_flag_a)",
+            }
+            if jform in add_direct:
+                return f"/* {setter} result */ {add_direct[jform]}"
+            helper = COND_HELPER.get(jform)
+            if helper:
+                fn = helper[0]
+                if fn.endswith('_cf'):
+                    fn = fn[:-3]
+                return f"/* {setter} result */ {fn}(FK_ADD, {ops})"
+            cc = COND_CODE.get(jform)
             if cc:
-                return f"/* {setter} result */ recomp_cond(_flag_k, {ops}, {cc})"
+                return f"/* {setter} result */ recomp_cond_slow(FK_ADD, {ops}, {cc})"
             return f"/* {setter}: unmapped {mnem} */ 0"
         elif setter == 'bt':
             # BT sets CF = bit tested. jb/jc take CF=1, jae/jnc take CF=0 --
