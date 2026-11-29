@@ -335,6 +335,7 @@ void     hle_gdi_clip(uint32_t hdc, int on, int l, int t, int r, int b);
 void     hle_gdi_fill(uint32_t hdc, int l, int t, int r, int b, uint32_t cr);
 int      hle_gdi_text_out(uint32_t hdc, int x, int y, const char *s);
 int      hle_gdi_measure(uint32_t hdc, const char *s, int n, int *w, int *h);
+int      hle_gdi_draw_text(uint32_t hdc, const char *s, int n, int *l, int *t, int *r, int *b, uint32_t fmt);
 extern const win32hle_shim win32hle_user32[];
 extern const win32hle_shim win32hle_winmm[];
 extern const win32hle_shim win32hle_lz32[];          /* LZOpenFileA & co: SZDD expanded in memory (lz32.c) */
@@ -356,6 +357,8 @@ int  hle_dd_surface_pixels(uint32_t obj, uint8_t **px, int *w, int *h, int *pitc
 void hle_dsound_set_master(float gain);              /* 0 mutes */
 void hle_dsound_set_buffer_gain(float gain);         /* the game's DirectSound buffers only (its sound volume), not host streams */
 int  hle_dsound_buffer_gains(uint32_t buffer, float *l, float *r);   /* a buffer's (or its 3D interface's) left and right gains, for tests */
+extern void (*hle_dsound_mix_hook)(const float *stereo, int frames, int rate);   /* pre-master mix tap, on the audio thread */
+void hle_dsound_stats(long *buffers, long *plays, long *streams);
 /* A host's answer to IDirectDrawSurface::QueryInterface for an interface the
  * surface does not serve itself (a Direct3D texture, a device): the object
  * (AddRef'd), or 0. */

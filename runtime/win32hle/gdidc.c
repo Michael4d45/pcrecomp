@@ -890,9 +890,148 @@ int hle_gdi_measure(uint32_t hdc, const char *s, int n, int *w, int *h) {
     int tw = 0, th = 0;
     if (TTF_SizeText(t, buf, &tw, &th) != 0) return 0;
     float sx = hscale(f, t);
-    if (w) *w = scaled(tw, sx);
+    if (w) *w = scaled(tw, sx) + (f->synth_bold ? n : 0);
     if (h) *h = th;
     return 1;
+}
+
+/* DrawTextA / DrawTextExA: single- and multi-line text, alignment, word wrap,
+ * clipping and DT_CALCRECT, rendered through text_out_at so 8bpp DirectDraw
+ * surface DCs match the live palette just as TextOutA does. */
+static void dt_measure(dc_t *d, const char *s, int n, int *w, int *h) {
+    font_t *f = d ? FONT(d->font) : FONT(SYSTEM_FONT);
+    TTF_Font *t = ttf_of(f);
+    int tw = 6 * (n > 0 ? n : 0), th = 13;
+    if (t) {
+        th = TTF_FontHeight(t);
+        if (n > 0) {
+            char buf[1024];
+            if (n >= (int)sizeof buf) n = sizeof buf - 1;
+            memcpy(buf, s, (size_t)n), buf[n] = 0;
+            if (TTF_SizeText(t, buf, &tw, &th) == 0)
+                tw = scaled(tw, hscale(f, t)) + (f->synth_bold ? n : 0);
+        } else tw = 0;
+    }
+    if (w) *w = tw;
+    if (h) *h = th > 0 ? th : 13;
+}
+
+int hle_gdi_draw_text(uint32_t hdc, const char *s, int n, int *l, int *t, int *r, int *b, uint32_t fmt) {
+    if (!s || !l || !t || !r || !b) return 0;
+    if (n < 0) n = (int)strlen(s);
+    dc_t *d = DC(hdc);
+    int line_h = 13;
+    dt_measure(d, "", 0, NULL, &line_h);
+
+    /* Copy and strip Win32 '&' mnemonics unless DT_NOPREFIX (0x0800). */
+    char clean[2048];
+    int cn = 0;
+    int noprefix = (fmt & 0x0800u) != 0;
+    for (int i = 0; i < n && cn < (int)sizeof clean - 1; i++) {
+        char c = s[i];
+        if (!noprefix && c == '&') {
+            if (i + 1 < n && s[i + 1] == '&') { clean[cn++] = '&'; i++; }
+            continue;
+        }
+        if (c == '\r') continue;
+        clean[cn++] = c;
+    }
+    clean[cn] = 0;
+
+    int single = (fmt & 0x0020u) != 0;                   /* DT_SINGLELINE */
+    int wrap   = !single && (fmt & 0x0010u) != 0;        /* DT_WORDBREAK */
+    int calcr  = (fmt & 0x0400u) != 0;                   /* DT_CALCRECT */
+    int noclip = (fmt & 0x0100u) != 0;                   /* DT_NOCLIP */
+    int rect_w = *r - *l;
+
+    /* Break clean[0..cn) into lines. */
+    const char *lp[256];
+    int ll[256], lw[256], nl = 0;
+    if (single) {
+        for (int i = 0; i < cn; i++) if (clean[i] == '\n') clean[i] = ' ';
+        lp[0] = clean, ll[0] = cn, nl = 1;
+        dt_measure(d, lp[0], ll[0], &lw[0], &line_h);
+    } else {
+        int pos = 0;
+        while (pos <= cn && nl < 256) {
+            int seg_end = pos;
+            while (seg_end < cn && clean[seg_end] != '\n') seg_end++;
+            int seg_pos = pos;
+            do {
+                int rem = seg_end - seg_pos;
+                int take = rem;
+                int w = 0;
+                if (wrap && rect_w > 0 && rem > 0) {
+                    dt_measure(d, clean + seg_pos, rem, &w, NULL);
+                    if (w > rect_w) {
+                        int best_sp = -1, fit = 0;
+                        for (int k = 1; k <= rem; k++) {
+                            int wk = 0;
+                            dt_measure(d, clean + seg_pos, k, &wk, NULL);
+                            if (wk <= rect_w) {
+                                fit = k;
+                                if (k < rem && (clean[seg_pos + k] == ' ' || clean[seg_pos + k] == '\t'))
+                                    best_sp = k;
+                            } else break;
+                        }
+                        if (best_sp > 0) take = best_sp;
+                        else take = fit > 0 ? fit : 1;
+                    }
+                }
+                int draw_len = take;
+                while (draw_len > 0 && (clean[seg_pos + draw_len - 1] == ' ' || clean[seg_pos + draw_len - 1] == '\t') && seg_pos + take < seg_end)
+                    draw_len--;
+                lp[nl] = clean + seg_pos, ll[nl] = draw_len;
+                dt_measure(d, lp[nl], ll[nl], &lw[nl], NULL);
+                nl++;
+                seg_pos += take;
+                while (seg_pos < seg_end && (clean[seg_pos] == ' ' || clean[seg_pos] == '\t') && wrap) seg_pos++;
+            } while (seg_pos < seg_end && nl < 256);
+            if (seg_end >= cn) break;
+            pos = seg_end + 1;
+        }
+    }
+
+    int max_w = 0;
+    for (int i = 0; i < nl; i++) if (lw[i] > max_w) max_w = lw[i];
+    int total_h = nl * line_h;
+    if (calcr) {
+        if (!wrap || *r <= *l) *r = *l + max_w;
+        *b = *t + total_h;
+        return total_h;
+    }
+    if (!d || !d->px) return total_h;
+
+    int s_clip = d->clip, s_cl = d->cl, s_ct = d->ct, s_cr = d->cr, s_cb = d->cb, s_align = d->align;
+    d->align = 0;
+    if (!noclip) {
+        int rl = *l - d->wox + d->vox, rt = *t - d->woy + d->voy;
+        int rr = *r - d->wox + d->vox, rb = *b - d->woy + d->voy;
+        if (d->clip) {
+            if (rl > d->cl) d->cl = rl;
+            if (rt > d->ct) d->ct = rt;
+            if (rr < d->cr) d->cr = rr;
+            if (rb < d->cb) d->cb = rb;
+        } else {
+            d->clip = 1, d->cl = rl, d->ct = rt, d->cr = rr, d->cb = rb;
+        }
+    }
+
+    int y = *t;
+    if (single && (fmt & 0x0004u)) y = *t + ((*b - *t) - line_h) / 2;   /* DT_VCENTER */
+    else if (single && (fmt & 0x0008u)) y = *b - line_h;                 /* DT_BOTTOM */
+
+    for (int i = 0; i < nl; i++, y += line_h) {
+        if (ll[i] <= 0) continue;
+        int x = *l;
+        if (fmt & 0x0001u) x = *l + ((*r - *l) - lw[i]) / 2;            /* DT_CENTER */
+        else if (fmt & 0x0002u) x = *r - lw[i];                          /* DT_RIGHT */
+        text_out_at(d, x, y, lp[i], ll[i]);
+    }
+    if (d->win) g_win_seq++;
+
+    d->clip = s_clip, d->cl = s_cl, d->ct = s_ct, d->cr = s_cr, d->cb = s_cb, d->align = s_align;
+    return total_h;
 }
 static void g_FillRect(void) {                           /* (hdc, &RECT, hbrush) */
     dc_t *d = DC(A32(0)); uint32_t rc = A32(1); gobj_t *b = GOBJ(A32(2));
