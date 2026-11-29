@@ -272,7 +272,7 @@ def entry_reads_flags(instructions):
 
 def lift_function_linear(lifter, name, instructions, leaders, func_start,
                          indirect_targets=None, eh_resume=None, alias_entries=None,
-                         eh_off=None):
+                         eh_off=None, shared_entries=None):
     """Lift a linearly-disassembled function to C code.
 
     The preamble comes from `lift32.FUNCTION_LOCALS`, not from a list written
@@ -302,33 +302,69 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     or jump to one of these addresses back into it (an __except block, a
     catch's continuation reached by the guest's own frame handler).
 
-    `alias_entries`: addresses inside this body that are also entries (catalog
-    aliases). Each gets a label and a case in the local dispatch, and the
-    prologue jumps there when g_alias_entry names it; `alias_stub` writes the
-    entry function that sets it. Lifting each alias as its own body instead
-    copies the rest of this one: on Rise of Legends that was 75% of the C.
+    `alias_entries`: legacy `g_alias_entry` dispatch inside this body
+    (`alias_stub` writes the entry function that sets it).
+
+    `shared_entries`: emit a shared `static void RECOMP_SHARED_CC <name>(uint32_t entry_va)`
+    body with a top-level `switch (entry_va)` dispatching to every entry in
+    `shared_entries` (including `func_start`), preserving the true entry VA in
+    `RECOMP_ENTER(entry_va)` / `g_cur_func` and guarding EH frame push/pop to
+    `func_start`. Pair with `shared_body_wrapper` for each `void sub_XXXXXXXX(void)`.
     """
     va = func_start & 0xFFFFFFFF
-    lines = [f'void {name}(void) {{']
+    addrs = {i.address for i in instructions}
+    shared = None
+    if shared_entries is not None:
+        shared = sorted({a & 0xFFFFFFFF for a in shared_entries} & addrs)
+        if va not in shared:
+            if va in addrs:
+                shared = sorted(set(shared) | {va})
+            else:
+                raise ValueError('shared body entry 0x%08X not in instructions' % va)
+        lines = [f'static void RECOMP_SHARED_CC {name}(uint32_t entry_va) {{']
+    else:
+        lines = [f'void {name}(void) {{']
     for decl in lift32.FUNCTION_LOCALS:
         lines.append(f'    {decl}')
     lines.append('    RECOMP_REGS_LOCALS')   # empty unless RECOMP_LOCAL_REGS
-    lines.append(f'    RECOMP_ENTER(0x{va:08X}u);')
-    if entry_reads_flags(instructions):
-        lines.append('    RECOMP_FLAGS_IN();   /* the entry reads flags its caller or jumper set */')
-    eh = sorted(a for a in (eh_resume or ()) if a in {i.address for i in instructions})
-    if eh and eh_off is not None:
-        lines.append('    static const uint32_t _eh_at[] = { %s, 0 };'
-                     % ', '.join('0x%08Xu' % a for a in eh))
-        lines.append('    RECOMP_EH_FRAME(%du, _eh_at);' % eh_off)
-    elif eh:
-        lines.append('    RECOMP_EH_ENTER();')
-    if eh:
-        leaders = set(leaders) | set(eh)
-    aliases = sorted(a for a in (alias_entries or ()) if a in {i.address for i in instructions})
-    if aliases:
-        lines.append('    if (g_alias_entry) { RECOMP_FLAGS_IN(); _itail_tgt = g_alias_entry; g_alias_entry = 0; goto _ljump; }')
-        leaders = set(leaders) | set(aliases)
+    if shared is not None:
+        lines.append('    RECOMP_ENTER(entry_va);')
+    else:
+        lines.append(f'    RECOMP_ENTER(0x{va:08X}u);')
+        if entry_reads_flags(instructions):
+            lines.append('    RECOMP_FLAGS_IN();   /* the entry reads flags its caller or jumper set */')
+    eh = sorted(a for a in (eh_resume or ()) if a in addrs)
+    if shared is not None:
+        if eh:
+            lines.append(f'    const int _eh_active = (entry_va == 0x{va:08X}u);')
+            lines.append('    recomp_ehframe_t _ehf;')
+            if eh_off is not None:
+                lines.append('    static const uint32_t _eh_at[] = { %s, 0 };'
+                             % ', '.join('0x%08Xu' % a for a in eh))
+                lines.append('    if (_eh_active) { RECOMP_EH_FRAME_INIT(%du, _eh_at); }' % eh_off)
+            else:
+                lines.append('    if (_eh_active) { RECOMP_EH_FRAME_INIT(4u, NULL); }')
+            leaders = set(leaders) | set(eh)
+        lines.append('    switch (entry_va) {')
+        for a in shared:
+            lines.append(f'      case 0x{a:08X}u: goto L_{a:08X};')
+        lines.append(f'      default: goto L_{va:08X};')
+        lines.append('    }')
+        leaders = set(leaders) | set(shared)
+        aliases = []
+    else:
+        if eh and eh_off is not None:
+            lines.append('    static const uint32_t _eh_at[] = { %s, 0 };'
+                         % ', '.join('0x%08Xu' % a for a in eh))
+            lines.append('    RECOMP_EH_FRAME(%du, _eh_at);' % eh_off)
+        elif eh:
+            lines.append('    RECOMP_EH_ENTER();')
+        if eh:
+            leaders = set(leaders) | set(eh)
+        aliases = sorted(a for a in (alias_entries or ()) if a in addrs)
+        if aliases:
+            lines.append('    if (g_alias_entry) { RECOMP_FLAGS_IN(); _itail_tgt = g_alias_entry; g_alias_entry = 0; goto _ljump; }')
+            leaders = set(leaders) | set(aliases)
     lines.append('')
 
     lifter._flag_state = None
@@ -357,8 +393,9 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
 
     # A body can hold code BELOW its entry: a branch back to a block the
     # compiler (or an assembly programmer) put before the label. The C runs in
-    # address order, so enter at the entry.
-    if instructions and instructions[0].address != va:
+    # address order, so enter at the entry. (Shared bodies already jump via the
+    # top-level switch.)
+    if shared is None and instructions and instructions[0].address != va:
         lines.append(f'    goto L_{va:08X};')
         leaders = set(leaders) | {va}
 
@@ -367,8 +404,9 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     # Carried across the label, `cmp ebx,0x102; jae L` reached L's `jbe` as the
     # TEST_Z of an unrelated `and` just above it (Nocturne's window procedure
     # never saw a WM_CHAR). Forget it there; the jcc reads _flag_k at runtime.
-    targets = {t for i in instructions if i.is_jump
-               for t in [i.get_branch_target()] if t is not None} | set(eh) | set(aliases)
+    targets = ({t for i in instructions if i.is_jump
+                for t in [i.get_branch_target()] if t is not None}
+               | set(eh) | set(aliases) | set(shared or ()))
 
     # A gap inside the body: instruction k can fall through, but the next one
     # emitted is not at its end, because the extent walk stopped there (a
@@ -379,7 +417,6 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     # the C went on at 0x0052C4C0 with an empty CD search path. So fall
     # through the way the CPU does: to a label if the address is in this body,
     # else as a tail call to it.
-    addrs = {i.address for i in instructions}
     gaps = {}
     for k in range(len(instructions) - 1):
         cur, nxt_i = instructions[k], instructions[k + 1]
@@ -429,7 +466,8 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
         # returns to its C caller whatever address was pushed, so lifting the
         # jmp as a tail call ended the span loop at the first trailing edge.
         nxt = instructions[k + 1] if k + 1 < len(instructions) else None
-        ret = push_return_label(insn, nxt, leaders, body_addrs)
+        ret = (None if (nxt is not None and shared is not None and nxt.address in shared)
+               else push_return_label(insn, nxt, leaders, body_addrs))
         if ret is not None:
             tgt = nxt.get_branch_target()
             call = (f'RECOMP_CALL(sub_{tgt:08X});' if lifter.lifted is None or tgt in lifter.lifted
@@ -508,11 +546,19 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     # is empty otherwise), including a body that runs off its closing brace.
     # In a function with an EH frame, a resolved RECOMP_ITAIL returns directly
     # via RECOMP_TAIL_CALL, so use RECOMP_ITAIL_EH to pop _ehf before jumping.
-    leave = 'RECOMP_EH_LEAVE(); ' if eh else ''
+    # Shared bodies cannot use Clang musttail (void(uint32_t) -> void(*)(void)),
+    # so they route through RECOMP_ITAIL_SHARED / RECOMP_ITAIL_SHARED_EH.
+    if shared is not None:
+        leave = 'if (_eh_active) RECOMP_EH_LEAVE(); ' if eh else ''
+    else:
+        leave = 'RECOMP_EH_LEAVE(); ' if eh else ''
     lines.append(f'    {leave}RECOMP_REGS_OUT();')
     lines.append('}')
     out = re.sub(r'\breturn;', '{ %sRECOMP_REGS_OUT(); return; }' % leave, '\n'.join(lines))
-    if eh:
+    if shared is not None:
+        itail_macro = 'RECOMP_ITAIL_SHARED_EH(' if eh else 'RECOMP_ITAIL_SHARED('
+        out = out.replace('RECOMP_ITAIL(', itail_macro).replace('RECOMP_RET_JUMP(', itail_macro)
+    elif eh:
         out = out.replace('RECOMP_ITAIL(', 'RECOMP_ITAIL_EH(')
     # x87 slots through _ST(i)/_STI(i) (recomp_types.h): the ring's st(i),
     # or under RECOMP_X87_LOCAL a local while the function pushed it
@@ -528,6 +574,97 @@ def alias_stub(name, va, parent):
     alias was reached by a call or a dispatch like any entry, so this is a
     plain C call, and the parent's `ret` on that path is the alias's own."""
     return 'void %s(void) { g_alias_entry = 0x%08Xu; %s(); }\n' % (name, va & 0xFFFFFFFF, parent)
+
+
+def shared_body_wrapper(entry_va, body_name, entry_name=None):
+    """Emit the 1-line external entry wrapper calling a shared `body_XXXXXXXX`."""
+    va = entry_va & 0xFFFFFFFF
+    name = entry_name or f'sub_{va:08X}'
+    return f'void {name}(void) {{ {body_name}(0x{va:08X}u); }}\n'
+
+
+def lift_shared_body(lifter, body_name, instructions, leaders, func_start, entry_vas,
+                     indirect_targets=None, eh_resume=None, eh_off=None):
+    """Lift a shared C implementation `static void RECOMP_SHARED_CC <body_name>(uint32_t entry_va)`
+    followed by 1-line `void sub_XXXXXXXX(void)` wrappers for `func_start` and every
+    entry in `entry_vas` whose address is present in `instructions`.
+
+    Returns `(combined_c, covered_vas)` where `covered_vas` is the sorted list of
+    entry VAs emitted as wrappers alongside `body_name` (always kept together in
+    one `.c` file).
+    """
+    va = func_start & 0xFFFFFFFF
+    addrs = {i.address for i in instructions}
+    covered = sorted(({va} | {a & 0xFFFFFFFF for a in entry_vas}) & addrs)
+    body = lift_function_linear(
+        lifter, body_name, instructions, leaders, va,
+        indirect_targets=indirect_targets, eh_resume=eh_resume, eh_off=eh_off,
+        shared_entries=covered)
+    wrappers = ''.join(shared_body_wrapper(a, body_name) for a in covered)
+    return body + '\n\n' + wrappers, covered
+
+
+def group_alias_clusters(reached_by_addr, starts=None, no_fold=(), no_host=(), eh_hosts=()):
+    """Group entries whose reached instructions are a subset of a containing body.
+
+    Parameters
+    ----------
+    reached_by_addr : dict[int, set[int]]
+        Map from entry VA to the set of instruction VAs `true_extent` walked.
+    starts : set[int] or None
+        Entry VAs classified as real starts (`entry_kind != "alias"` minus splits).
+        Preferred over aliases when breaking ties on identical instruction sets.
+    no_fold : iterable[int]
+        Entry VAs that must stay standalone (never folded into another host), e.g.
+        HLE shims and EH-framed entries.
+    no_host : iterable[int]
+        Entry VAs that may not host other entries, e.g. HLE shims.
+    eh_hosts : iterable[int]
+        Entry VAs that install an EH frame; avoided as host when a non-EH root
+        also contains the alias.
+
+    Returns
+    -------
+    (clusters, folded_to)
+        `clusters` maps each root VA -> sorted list of folded alias VAs.
+        `folded_to` maps each folded alias VA -> its root VA (always 1 hop, no cycles).
+    """
+    starts_set = set(starts) if starts is not None else set()
+    no_fold_set = set(no_fold)
+    no_host_set = set(no_host)
+    eh_set = set(eh_hosts)
+
+    # Strict topological order: largest bodies first, starts before aliases,
+    # non-EH before EH, then lowest VA. Any root chosen earlier is never folded
+    # later, so every folded entry maps directly to a final root in one hop.
+    order = sorted(
+        reached_by_addr,
+        key=lambda a: (-len(reached_by_addr[a]), 0 if a in starts_set else 1,
+                       0 if a not in eh_set else 1, a))
+
+    va_to_roots = {}
+    clusters = {}
+    folded_to = {}
+
+    for a in order:
+        ra = reached_by_addr[a]
+        if ra and a not in no_fold_set:
+            cands = [h for h in va_to_roots.get(a, ()) if ra <= reached_by_addr[h]]
+            if cands:
+                # Prefer a non-EH host, then the smallest containing body, then lowest VA.
+                best = min(cands, key=lambda h: (1 if h in eh_set else 0, len(reached_by_addr[h]), h))
+                clusters[best].append(a)
+                folded_to[a] = best
+                continue
+        clusters[a] = []
+        if ra and a not in no_host_set:
+            for va in ra:
+                va_to_roots.setdefault(va, []).append(a)
+
+    for h in clusters:
+        if clusters[h]:
+            clusters[h].sort()
+    return clusters, folded_to
 
 
 def write_chunk(output_dir, file_idx, funcs):

@@ -1610,6 +1610,17 @@ RECOMP_WEAK void (*recomp_trap_hook)(uint32_t code, uint32_t va);
 #ifndef RECOMP_TAIL_CALL
 #define RECOMP_TAIL_CALL(fn) do { (fn)(); return; } while (0)
 #endif
+/* Shared alias bodies (`static void RECOMP_SHARED_CC body_XXXXXXXX(uint32_t entry_va)`)
+ * take entry_va as a parameter, so Clang musttail cannot jump from void(uint32_t) to
+ * void(*)(void). Passing entry_va in ECX on 32-bit MSVC (__fastcall) lets each 1-line
+ * wrapper emit a sibling jmp with zero stack growth, and the plain tail return inside
+ * shared bodies emits a sibling jmp on both MSVC /O2 and Clang -fno-pie. */
+#if defined(_MSC_VER) && defined(_M_IX86)
+#define RECOMP_SHARED_CC __fastcall
+#else
+#define RECOMP_SHARED_CC
+#endif
+#define RECOMP_TAIL_CALL_SHARED(fn) do { (fn)(); return; } while (0)
 #ifdef _MSC_VER
 static __declspec(noinline) void recomp_itail_miss(uint32_t va) {
 #else
@@ -1617,17 +1628,19 @@ static __attribute__((noinline, cold, unused)) void recomp_itail_miss(uint32_t v
 #endif
     fprintf(stderr, "ITAIL: unresolved VA 0x%08X from 0x%08X\n", va, g_cur_func);
 }
-#define RECOMP_ITAIL_P(target_va, eh_leave) do { \
+#define RECOMP_ITAIL_P(target_va, eh_leave, tail_call) do { \
     uint32_t _va = (uint32_t)(target_va); \
     RECOMP_ICALL_TRACE(_va); \
     recomp_func_t _fn = RECOMP_RESOLVE_SITE(_va); \
-    if (_fn) { eh_leave; RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); RECOMP_TAIL_CALL(_fn); } \
+    if (_fn) { eh_leave; RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); tail_call(_fn); } \
     else if (_va == RECOMP_RETADDR) { /* setjmp and friends return by jumping \
         to the saved return address; that is a return, not a missing target. */ } \
     else if (!RECOMP_EH_MISS(_va)) recomp_itail_miss(_va); \
 } while(0)
-#define RECOMP_ITAIL(target_va)    RECOMP_ITAIL_P(target_va, (void)0)
-#define RECOMP_ITAIL_EH(target_va) RECOMP_ITAIL_P(target_va, RECOMP_EH_LEAVE())
+#define RECOMP_ITAIL(target_va)           RECOMP_ITAIL_P(target_va, (void)0, RECOMP_TAIL_CALL)
+#define RECOMP_ITAIL_EH(target_va)        RECOMP_ITAIL_P(target_va, RECOMP_EH_LEAVE(), RECOMP_TAIL_CALL)
+#define RECOMP_ITAIL_SHARED(target_va)    RECOMP_ITAIL_P(target_va, (void)0, RECOMP_TAIL_CALL_SHARED)
+#define RECOMP_ITAIL_SHARED_EH(target_va) RECOMP_ITAIL_P(target_va, do { if (_eh_active) RECOMP_EH_LEAVE(); } while (0), RECOMP_TAIL_CALL_SHARED)
 
 /* `push target; ret` (Lifter dos=True): a jump to a computed address. Its own
  * name, so generate.py does not take it for an intra-function indirect jump. */
@@ -1688,8 +1701,7 @@ void recomp_eh_resume(recomp_ehframe_t* f, uint32_t resume);
  * __except block, __CxxFrameHandler's jump to a catch's continuation -- is an
  * indirect call or jump to an address that has no dispatch entry; the miss
  * goes to recomp_eh_jump_hook, which longjmps here. */
-#define RECOMP_EH_FRAME(off_, list_)                                          \
-    recomp_ehframe_t _ehf;                                                    \
+#define RECOMP_EH_FRAME_INIT(off_, list_)                                     \
     _ehf.entry_esp = g_esp;                                                   \
     _ehf.func = g_cur_func;                                                   \
     _ehf.off = (off_);                                                        \
@@ -1697,6 +1709,9 @@ void recomp_eh_resume(recomp_ehframe_t* f, uint32_t resume);
     recomp_eh_push(&_ehf);                                                    \
     if (setjmp(_ehf.jb)) { RECOMP_REGS_IN(); _flag_k = FK_NONE; RECOMP_X87_CLEAR(); \
                            _itail_tgt = _ehf.resume; goto _ljump; }
+#define RECOMP_EH_FRAME(off_, list_)                                          \
+    recomp_ehframe_t _ehf;                                                    \
+    RECOMP_EH_FRAME_INIT(off_, list_)
 #define RECOMP_EH_LEAVE() recomp_eh_pop(&_ehf)
 /* A backward branch in lifted code: a loop. Every RECOMP_YIELD_EVERY of them,
  * hand the machine to other guest threads if the host has a way to
