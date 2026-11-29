@@ -115,6 +115,36 @@ int main(void) {
         }
     }
 
+    /* DrawTextA on an 8bpp palette surface: draws matching palette index, clips, DT_CALCRECT */
+    {
+        static uint8_t surf[120 * 40];
+        static uint32_t pal[256];
+        memset(surf, 0, sizeof surf);
+        memset(pal, 0, sizeof pal);
+        pal[0] = 0x00000000u;                            /* black */
+        pal[7] = 0x00EBA66Eu;                            /* RGB(110, 166, 235) as PALETTEENTRY */
+        uint32_t sdc = hle_gdi_surface_dc_pal(surf, 120, 40, 120, 8, pal);
+        call("SetBkMode", 2, (uint32_t[]){ sdc, 1 });    /* TRANSPARENT */
+        call("SetTextColor", 2, (uint32_t[]){ sdc, 0x00EBA66Eu });
+        uint32_t msg = hle_scratch_copy("Hello Chat", 11);
+        uint32_t *drc = (uint32_t *)hle_alloc(16);
+        drc[0] = 2, drc[1] = 2, drc[2] = 110, drc[3] = 30;
+        uint32_t ch = call("DrawTextA", 5, (uint32_t[]){ sdc, msg, (uint32_t)-1, A(drc), 0x0400u }); /* DT_CALCRECT */
+        ok("DrawTextA DT_CALCRECT height > 0", ch > 0 && drc[3] > drc[1] && drc[2] > drc[0]);
+        int before = 0;
+        for (size_t i = 0; i < sizeof surf; i++) if (surf[i] == 7) before++;
+        ok("DrawTextA DT_CALCRECT draws nothing", before == 0);
+        drc[0] = 2, drc[1] = 2, drc[2] = 60, drc[3] = 30;
+        call("DrawTextA", 5, (uint32_t[]){ sdc, msg, (uint32_t)-1, A(drc), 0x0020u }); /* DT_SINGLELINE */
+        int inside = 0, outside = 0;
+        for (int y = 0; y < 40; y++)
+            for (int x = 0; x < 120; x++)
+                if (surf[y * 120 + x] == 7) { if (x >= 2 && x < 60 && y >= 2 && y < 30) inside++; else outside++; }
+        ok("DrawTextA draws matched 8bpp palette pixels", inside > 10);
+        ok("DrawTextA clips to rect", outside == 0);
+        hle_gdi_release_dc(sdc);
+    }
+
     printf("%s: %d failure(s)\n", fails ? "FAIL" : "ok", fails);
     return fails != 0;
 }

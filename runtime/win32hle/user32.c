@@ -2402,14 +2402,17 @@ static void u_UnionRect(void) {
 static void u_AdjustWindowRect(void)   { RET(1, 3); }    /* no non-client area here */
 static void u_AdjustWindowRectEx(void) { RET(1, 4); }
 
-/* text: one fixed-pitch measure for everything (the game draws its own) */
+/* DrawTextA: delegates to gdidc.c so 8bpp DD surface DCs and DIB DCs both
+ * render with palette matching, clipping, alignment and word wrap. */
 static void u_DrawTextA(void) {                          /* (hdc, text, n, rect, format) */
+    uint32_t hdc = A32(0), r = A32(3), fmt = A32(4);
     const char *s = ASTR(1);
     int n = (int)A32(2);
-    uint32_t r = A32(3);
-    if (n < 0) n = s ? (int)strlen(s) : 0;
-    if (r && (A32(4) & 0x400u)) MEM32(r + 8) = MEM32(r) + (uint32_t)(n * 6), MEM32(r + 12) = MEM32(r + 4) + 13;   /* DT_CALCRECT */
-    RET(13, 5);
+    if (!r) RET(0, 5);
+    int l = (int)MEM32(r), t = (int)MEM32(r + 4), ri = (int)MEM32(r + 8), b = (int)MEM32(r + 12);
+    int h = hle_gdi_draw_text(hdc, s, n, &l, &t, &ri, &b, fmt);
+    if (fmt & 0x0400u) MEM32(r) = (uint32_t)l, MEM32(r + 4) = (uint32_t)t, MEM32(r + 8) = (uint32_t)ri, MEM32(r + 12) = (uint32_t)b;
+    RET((uint32_t)h, 5);
 }
 
 /* wsprintfA is cdecl: the caller pops, so only the return address goes. */

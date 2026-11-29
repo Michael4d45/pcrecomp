@@ -63,8 +63,17 @@ static float g_master = 1.0f;
 static float g_buffer_gain = 1.0f;   /* on the buffers alone: a host's own streams (music, films) keep theirs */
 static uint64_t g_mix_at;       /* when the last mix ran (SDL's counter) */
 static int g_mix_frames;        /* ...and how many output frames it made */
+void (*hle_dsound_mix_hook)(const float *stereo, int frames, int rate);
+static long g_stat_buffers, g_stat_plays, g_stat_streams;
 void hle_dsound_set_master(float gain) { g_master = gain; }
 void hle_dsound_set_buffer_gain(float gain) { g_buffer_gain = gain; }
+void hle_dsound_stats(long *buffers, long *plays, long *streams) {
+    pthread_mutex_lock(&g_mix);
+    if (buffers) *buffers = g_stat_buffers;
+    if (plays) *plays = g_stat_plays;
+    if (streams) *streams = g_stat_streams;
+    pthread_mutex_unlock(&g_mix);
+}
 static dsbuf *buf_of(uint32_t self);
 int hle_dsound_buffer_gains(uint32_t buffer, float *l, float *r) {
     pthread_mutex_lock(&g_mix);
@@ -127,6 +136,7 @@ int hle_audio_stream_open(int rate, int channels) {
             g_stream[i].ring = (int16_t *)calloc(STREAM_FRAMES * 2, 2);
             g_stream[i].used = 1, g_stream[i].channels = channels, g_stream[i].rate = rate, g_stream[i].gain = 1.0f;
             g_stream[i].rd = g_stream[i].wr = 0, g_stream[i].pos = 0;
+            g_stat_streams++;
         }
     pthread_mutex_unlock(&g_mix);
     return id;
@@ -195,6 +205,8 @@ static void mix(void *ud, Uint8 *stream, int len) {
         }
     }
     pthread_mutex_unlock(&g_mix);
+    void (*tap)(const float *, int, int) = hle_dsound_mix_hook;
+    if (tap) tap(acc, frames, OUT_RATE);
     int16_t *out = (int16_t *)stream;
     for (int k = 0; k < 2 * frames; k++) {
         float v = acc[k] * g_master * 32767.0f;
@@ -340,7 +352,7 @@ static uint32_t new_buffer(dsbuf *b) {
     pthread_mutex_lock(&g_mix);
     int slot = -1;
     for (int i = 0; i < MAX_BUFS && slot < 0; i++) if (!g_buf[i]) slot = i;
-    if (slot >= 0) g_buf[slot] = b;
+    if (slot >= 0) { g_buf[slot] = b; if (!b->primary) g_stat_buffers++; }
     pthread_mutex_unlock(&g_mix);
     if (slot < 0) return 0;
     uint32_t o = hle_com_new(g_vt_buf, 12);
@@ -429,6 +441,7 @@ static void b_Play(void) {                               /* (this, reserved, pri
     if (!b) RET(DSERR_INVALIDPARAM, 4);
     pthread_mutex_lock(&g_mix);
     if (!b->playing) b->mixed = 0;
+    if (!b->primary) g_stat_plays++;
     b->playing = 1, b->looping = (A32(3) & DSBPLAY_LOOPING) != 0;
     pthread_mutex_unlock(&g_mix);
     RET(DS_OK, 4);

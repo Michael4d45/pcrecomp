@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <SDL2/SDL.h>
 #include "win32hle.h"
 #include "host.h"
 
@@ -63,6 +64,16 @@ static void pos3d(const char *method, uint32_t obj, float x, float y, float z) {
 static void set1(const char *method, uint32_t obj, uint32_t v) { uint32_t a[3] = { obj, v, 0 }; call(method, 3, a); }
 static uint32_t release(const char *method, uint32_t obj) { return call(method, 1, &obj); }
 static void gains(uint32_t obj, float *l, float *r) { *l = *r = -1.0f; ok("gains", hle_dsound_buffer_gains(obj, l, r)); }
+
+static volatile int g_tap_calls;
+static volatile float g_tap_peak;
+static void test_mix_tap(const float *stereo, int frames, int rate) {
+    if (rate != 44100 || frames <= 0) return;
+    float p = 0.0f;
+    for (int i = 0; i < 2 * frames; i++) { float a = fabsf(stereo[i]); if (a > p) p = a; }
+    if (p > g_tap_peak) g_tap_peak = p;
+    g_tap_calls++;
+}
 
 int main(void) {
     recomp_host_init();
@@ -144,6 +155,27 @@ int main(void) {
     gains(tc, &l, &r);
     ok("...and not the next one", near(l, 1) && near(r, 1));
     ok("3D interface Release frees both", release("IDirectSound3DBuffer::Release", t) == 0);
+
+    /* mix tap receives pre-master audio even when master is muted, and stats count streams */
+    {
+        hle_dsound_set_master(0.0f);
+        hle_dsound_mix_hook = test_mix_tap;
+        int sid = hle_audio_stream_open(44100, 2);
+        ok("stream open for mix tap", sid >= 0);
+        if (sid >= 0) {
+            int16_t tone[1024 * 2];
+            for (int i = 0; i < 1024 * 2; i++) tone[i] = (i & 2) ? 16000 : -16000;
+            for (int k = 0; k < 8; k++) hle_audio_stream_push(sid, tone, 1024);
+            for (int w = 0; w < 50 && g_tap_peak < 0.1f; w++) SDL_Delay(10);
+            hle_audio_stream_close(sid);
+        }
+        hle_dsound_mix_hook = NULL;
+        hle_dsound_set_master(1.0f);
+        long nb = 0, np = 0, ns = 0;
+        hle_dsound_stats(&nb, &np, &ns);
+        ok("mix tap saw audio while muted", g_tap_calls > 0 && g_tap_peak > 0.2f);
+        ok("dsound stats counted buffers and streams", nb >= 3 && ns >= 1);
+    }
 
     printf(fails ? "dsound_selftest: %d failed\n" : "dsound_selftest: ok\n", fails);
     return fails != 0;
