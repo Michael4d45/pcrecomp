@@ -273,6 +273,15 @@ void native32_input_key(int dik, int down);
 extern void (*native32_cb_in)(uint32_t* args);
 extern void (*native32_cb_out)(uint32_t* args, uint32_t* eax);
 
+/* Direct native -> guest executable callback thunks (bypassing VEH).
+ * native32_cb_thunk returns a 16-byte executable trampoline (`mov eax, va; jmp cb_tramp`)
+ * for any lifted guest VA or shim VA, or (void*)(uintptr_t)va unchanged otherwise.
+ * native32_cb_guest_va reverses a thunk address back to its guest VA (or 0 if not a thunk).
+ * native32_cb_stats reports total callbacks entered vs those dispatched via VEH. */
+void* native32_cb_thunk(uint32_t va);
+uint32_t native32_cb_guest_va(uint32_t ptr);
+void native32_cb_stats(uint32_t* total_out, uint32_t* veh_out);
+
 /* Diagnostics: set before running. */
 extern int native32_trace_native;     /* one line per native call */
 extern int native32_trace_callbacks;  /* one line per Windows -> guest call */

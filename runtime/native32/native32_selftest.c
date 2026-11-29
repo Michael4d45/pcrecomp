@@ -12,8 +12,10 @@
 #include <string.h>
 #include "native32.h"
 
-/* Two "lifted" guest SEH handlers at made-up addresses (seh32.c's check). */
+/* Two "lifted" guest SEH handlers and two "lifted" guest WndProcs (at addresses
+ * inside the mapped version.dll range 0x20000000 for direct-thunk tests). */
 static uint32_t seh_seen, seh_unwinds;
+static uint32_t wp_calls, wp_nested_calls;
 static void seh_skip(void) {           /* ExceptionContinueSearch; counts unwinds */
     uint32_t er = MEM32(g_esp + 4);
     if (MEM32(er + 4) & 2) seh_unwinds++;
@@ -23,9 +25,53 @@ static void seh_take(void) {           /* ExceptionContinueExecution */
     seh_seen = MEM32(MEM32(g_esp + 4));
     g_eax = 0; g_esp += 4;
 }
-const recomp_dispatch_entry_t recomp_dispatch_table[2] = {
+static void guest_wndproc_a(void) {    /* stdcall (hwnd, msg, wParam, lParam) -> ret 16 */
+    HWND h = (HWND)(uintptr_t)MEM32(g_esp + 4);
+    UINT m = MEM32(g_esp + 8);
+    WPARAM w = MEM32(g_esp + 12);
+    LPARAM l = MEM32(g_esp + 16);
+    wp_calls++;
+    if (m == WM_APP + 1) {
+        g_eax = (uint32_t)(w * 10 + l + 7);
+        g_esp += 20;
+        return;
+    }
+    if (m == WM_APP + 2) {
+        /* Nested re-entrant SendMessageA back into the same WndProc! */
+        int n = mach_release();
+        LRESULT r = SendMessageA(h, WM_APP + 1, w + 1, l + 2);
+        mach_reacquire(n);
+        wp_nested_calls++;
+        g_eax = (uint32_t)(r + 1000);
+        g_esp += 20;
+        return;
+    }
+    int n = mach_release();
+    LRESULT r = DefWindowProcA(h, m, w, l);
+    mach_reacquire(n);
+    g_eax = (uint32_t)r;
+    g_esp += 20;
+}
+static void guest_wndproc_b(void) {    /* subclassed proc: returns w + 555 on WM_APP+1 */
+    HWND h = (HWND)(uintptr_t)MEM32(g_esp + 4);
+    UINT m = MEM32(g_esp + 8);
+    WPARAM w = MEM32(g_esp + 12);
+    LPARAM l = MEM32(g_esp + 16);
+    if (m == WM_APP + 1) {
+        g_eax = (uint32_t)(w + 555);
+        g_esp += 20;
+        return;
+    }
+    int n = mach_release();
+    LRESULT r = DefWindowProcA(h, m, w, l);
+    mach_reacquire(n);
+    g_eax = (uint32_t)r;
+    g_esp += 20;
+}
+const recomp_dispatch_entry_t recomp_dispatch_table[4] = {
+    { 0x20001000u, guest_wndproc_a }, { 0x20001010u, guest_wndproc_b },
     { 0x7FFE0000u, seh_skip }, { 0x7FFE0010u, seh_take } };
-const uint32_t recomp_dispatch_count = 2;
+const uint32_t recomp_dispatch_count = 4;
 recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return NULL; }
 
 static int __stdcall add3(int a, int b, int c) { return a + b * 10 + c * 100; }
@@ -352,6 +398,78 @@ int main(void) {
             RemoveDirectoryW(dir);
         }
         native32_set_codepage(0);
+    }
+
+    /* Direct WndProc callback thunks bypassing VEH: RegisterClassA,
+     * CreateWindowExA, SendMessageA, nested re-entrant SendMessageA,
+     * CallWindowProcA, SetWindowLongA/GetWindowLongA/GetClassLongA/GetClassInfoA
+     * round-tripping the original guest VA, with 0 VEH callback faults. */
+    {
+        uint32_t va_a = 0x20001000u, va_b = 0x20001010u;
+        void* ta1 = native32_cb_thunk(va_a);
+        void* ta2 = native32_cb_thunk(va_a);
+        void* tb  = native32_cb_thunk(va_b);
+        CHECK(ta1 != NULL && ta1 != (void*)(uintptr_t)va_a);
+        CHECK(ta1 == ta2);                                         /* deduplicated */
+        CHECK(tb != NULL && tb != ta1 && tb != (void*)(uintptr_t)va_b);
+        CHECK(native32_cb_guest_va((uint32_t)(uintptr_t)ta1) == va_a);
+        CHECK(native32_cb_guest_va((uint32_t)(uintptr_t)tb) == va_b);
+        CHECK(native32_cb_guest_va((uint32_t)(uintptr_t)DefWindowProcA) == 0);
+        CHECK(native32_cb_thunk(0) == NULL);
+        CHECK(native32_cb_thunk((uint32_t)(uintptr_t)DefWindowProcA) == (void*)DefWindowProcA);
+        CHECK(native32_cb_thunk(0x20001020u) == (void*)0x20001020u); /* unlifted guest VA unchanged */
+        CHECK(recomp_lookup((uint32_t)(uintptr_t)ta1) == guest_wndproc_a);
+
+        uint32_t tot0 = 0, veh0 = 0, tot1 = 0, veh1 = 0;
+        native32_cb_stats(&tot0, &veh0);
+
+        WNDCLASSA wc;
+        memset(&wc, 0, sizeof wc);
+        wc.lpfnWndProc = (WNDPROC)ta1;
+        wc.hInstance = GetModuleHandleA(NULL);
+        wc.lpszClassName = "native32_direct_cb_test";
+        ATOM cls = RegisterClassA(&wc);
+        CHECK(cls != 0);
+        HWND hw = CreateWindowExA(0, wc.lpszClassName, "test", WS_OVERLAPPED,
+                                  0, 0, 64, 64, NULL, NULL, wc.hInstance, NULL);
+        CHECK(hw != NULL);
+        if (hw) {
+            LRESULT r1 = SendMessageA(hw, WM_APP + 1, 3, 4);
+            CHECK(r1 == 41);                                       /* 3*10 + 4 + 7 */
+            LRESULT r2 = SendMessageA(hw, WM_APP + 2, 5, 6);
+            CHECK(r2 == 1075 && wp_nested_calls == 1);             /* ((5+1)*10 + (6+2) + 7) + 1000 */
+            LRESULT r3 = CallWindowProcA((WNDPROC)ta1, hw, WM_APP + 1, 2, 1);
+            CHECK(r3 == 28);                                       /* 2*10 + 1 + 7 */
+
+            /* Through the guest wrapper APIs, SetWindowLongA/GetWindowLongA/GetClassLongA
+             * unwrap thunks back to the guest VA and wrap new guest VAs into thunks. */
+            uint32_t cb_wrap_func(const char* name);
+            typedef LONG (WINAPI *gwl_t)(HWND, int);
+            typedef LONG (WINAPI *swl_t)(HWND, int, LONG);
+            typedef DWORD (WINAPI *gcl_t)(HWND, int);
+            typedef BOOL (WINAPI *gci_t)(HINSTANCE, LPCSTR, LPWNDCLASSA);
+            typedef LRESULT (WINAPI *cwp_t)(WNDPROC, HWND, UINT, WPARAM, LPARAM);
+            gwl_t w_gwl = (gwl_t)(uintptr_t)cb_wrap_func("GetWindowLongA");
+            swl_t w_swl = (swl_t)(uintptr_t)cb_wrap_func("SetWindowLongA");
+            gcl_t w_gcl = (gcl_t)(uintptr_t)cb_wrap_func("GetClassLongA");
+            gci_t w_gci = (gci_t)(uintptr_t)cb_wrap_func("GetClassInfoA");
+            cwp_t w_cwp = (cwp_t)(uintptr_t)cb_wrap_func("CallWindowProcA");
+            CHECK(w_gwl && w_swl && w_gcl && w_gci && w_cwp);
+            CHECK((uint32_t)w_gwl(hw, GWL_WNDPROC) == va_a);
+            CHECK((uint32_t)w_gcl(hw, GCL_WNDPROC) == va_a);
+            WNDCLASSA info;
+            CHECK(w_gci(wc.hInstance, wc.lpszClassName, &info) && (uint32_t)(uintptr_t)info.lpfnWndProc == va_a);
+            CHECK((uint32_t)w_swl(hw, GWL_WNDPROC, (LONG)va_b) == va_a);
+            CHECK((uint32_t)w_gwl(hw, GWL_WNDPROC) == va_b);
+            CHECK(SendMessageA(hw, WM_APP + 1, 10, 0) == 565);     /* guest_wndproc_b */
+            CHECK(w_cwp((WNDPROC)(uintptr_t)va_a, hw, WM_APP + 1, 4, 5) == 52);
+            DestroyWindow(hw);
+        }
+        UnregisterClassA(wc.lpszClassName, wc.hInstance);
+
+        native32_cb_stats(&tot1, &veh1);
+        CHECK(tot1 >= tot0 + 5);                                   /* direct callbacks ran */
+        CHECK(veh1 == veh0);                                       /* ZERO VEH callback faults! */
     }
 
     printf("native32 selftest: %s\n", fails ? "FAILED" : "ok");
