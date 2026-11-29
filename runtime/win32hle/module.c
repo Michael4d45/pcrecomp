@@ -265,15 +265,22 @@ static void k_FreeResource(void)   { RET(0, 1); }
 static void k_SizeofResource(void) { uint32_t n = 0; hle_resource_data(A32(0), A32(1), &n); RET(n, 2); }
 
 /* LoadStringA(hInstance, id, buf, n): string tables are blocks of 16 counted
- * UTF-16 strings, block id/16 + 1. */
+ * UTF-16 strings, block (LOWORD(id) / 16) + 1. */
 int hle_load_string(uint32_t hmod, uint32_t id, char *buf, int n) {
-    uint32_t r = hle_find_resource(hmod, id / 16 + 1, 6);
+    id &= 0xFFFFu;
+    uint32_t r = hle_find_resource(hmod, (id >> 4) + 1u, 6);
     uint32_t size = 0, p = r ? hle_resource_data(hmod, r, &size) : 0;
     if (!p || !buf || n <= 0) { if (buf && n > 0) buf[0] = 0; return 0; }
-    for (uint32_t k = 0; k < id % 16; k++) p += 2 + 2u * MEM16(p);
+    uint32_t end = p + size;
+    for (uint32_t k = 0; k < (id & 15u); k++) {
+        if (p + 2u > end) { buf[0] = 0; return 0; }
+        p += 2u + 2u * MEM16(p);
+    }
+    if (p + 2u > end) { buf[0] = 0; return 0; }
     int len = MEM16(p), k = 0;
+    if (p + 2u + 2u * (uint32_t)len > end) len = (int)((end - (p + 2u)) / 2u);
     for (; k < len && k < n - 1; k++) {
-        uint16_t c = MEM16(p + 2 + 2u * (uint32_t)k);
+        uint16_t c = MEM16(p + 2u + 2u * (uint32_t)k);
         buf[k] = (char)(c < 256 ? c : '?');
     }
     buf[k] = 0;
